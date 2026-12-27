@@ -239,6 +239,8 @@ pub struct Searcher<'a> {
     pub acc_valid: Vec<u8>,
     pub acc_max_ply: usize,
     pub acc_cache: crate::eval::nnue::legacy::AccCache,
+    pub follow_pv: Vec<bool>,
+    pub last_pv: Vec<Move>,
     pub prof: bool,
     pub prof_time: [u64; 12],
     pub prof_count: [u64; 12],
@@ -297,6 +299,8 @@ impl<'a> Searcher<'a> {
             acc_valid: vec![0u8; MAX_PLY_USIZE],
             acc_max_ply: 0,
             acc_cache: net.new_acc_cache(),
+            follow_pv: vec![false; MAX_PLY_USIZE],
+            last_pv: Vec::new(),
             prof: PROFILING,
             prof_time: [0; 12],
             prof_count: [0; 12],
@@ -1534,6 +1538,13 @@ impl<'a> Searcher<'a> {
         let in_check = pos.checkers() != 0;
         let us = pos.side_to_move;
         let all_node = !is_pv && !cut_node;
+        let follow_pv = if ply > 0 {
+            self.follow_pv[ply_usize - 1]
+                && self.last_pv.get(ply_usize - 1) == Some(&self.move_stack[ply_usize - 1])
+        } else {
+            true
+        };
+        self.follow_pv[ply_usize] = follow_pv;
 
         let mut moves = MoveList::new();
         if PROFILING {
@@ -1631,7 +1642,7 @@ impl<'a> Searcher<'a> {
                     if !self.see_ge_record(pos, m, -margin) {
                         continue;
                     }
-                } else if !(is_pv && tt_pv && m == tt_move) {
+                } else if !(is_pv && follow_pv) {
                     let history = self.quiet_history_raw(pos, m, ply_usize);
                     if history < -3020 * depth {
                         continue;
@@ -1879,6 +1890,9 @@ impl<'a> Searcher<'a> {
             let mv = self.root_moves[i].mv;
             let gives_check = pos.gives_check(mv);
             self.do_move_record(pos, mv, gives_check, 0);
+            self.move_stack[0] = mv;
+            self.piece_stack[0] = pos.piece_on(mv.to_sq());
+            self.follow_pv[0] = true;
             self.invalidate_after_move(0);
 
             let score;
@@ -2009,6 +2023,10 @@ impl<'a> Searcher<'a> {
             for pv_idx in 0..multi_pv {
                 if self.stopped {
                     break;
+                }
+                self.last_pv.clear();
+                if let Some(rm) = prev_root.get(pv_idx) {
+                    self.last_pv.extend_from_slice(&rm.pv);
                 }
                 let use_aspiration = multi_pv == 1 && depth >= 4;
                 let delta = 10 + (self.thread_id as i32 % 8);

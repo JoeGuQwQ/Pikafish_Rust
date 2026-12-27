@@ -694,23 +694,13 @@ pub struct AccCache {
     entries: Vec<[CacheEntry; 2]>,
 }
 
-const KING_CACHE_MAPS: [u8; SQUARE_NB] = [
-    0, 0, 0, 6, 0, 3, 0, 0, 0, // rank 0
-    0, 0, 0, 7, 1, 4, 0, 0, 0, // rank 1
-    0, 0, 0, 8, 2, 5, 0, 0, 0, // rank 2
-    0, 0, 0, 0, 0, 0, 0, 0, 0, // rank 3
-    0, 0, 0, 0, 0, 0, 0, 0, 0, // rank 4
-    0, 0, 0, 0, 0, 0, 0, 0, 0, // rank 5
-    0, 0, 0, 0, 0, 0, 0, 0, 0, // rank 6
-    0, 0, 0, 8, 2, 5, 0, 0, 0, // rank 7
-    0, 0, 0, 7, 1, 4, 0, 0, 0, // rank 8
-    0, 0, 0, 6, 0, 3, 0, 0, 0, // rank 9
-];
+/// Number of (feature bucket, mirror) combinations: 24 PSQ buckets x 2 mirrors.
+const ACC_CACHE_ENTRIES: usize = 24 * 2;
 
 impl AccCache {
     pub fn new(net: &LegacyNetwork) -> AccCache {
-        let mut entries = Vec::with_capacity((9 + 6) * 4);
-        for _ in 0..((9 + 6) * 4) {
+        let mut entries = Vec::with_capacity(ACC_CACHE_ENTRIES);
+        for _ in 0..ACC_CACHE_ENTRIES {
             let entry = CacheEntry {
                 acc: {
                     let mut a = [0i16; L1];
@@ -744,16 +734,10 @@ fn refresh_perspective_cached_impl(
     let (bucket, mirror) = halfka_feature_bucket(pos, perspective);
     out.bucket[c] = bucket;
     out.mirror[c] = mirror;
-    let attack_bucket = halfka_attack_bucket(pos, perspective);
-
-    let mut cache_index = KING_CACHE_MAPS[pos.king_square(perspective)] as usize;
-    if cache_index < 3 && mirror {
-        cache_index += 9;
-        if requires_mid_mirror(pos, perspective, false) {
-            cache_index += 3;
-        }
-    }
-    let entry = &mut cache.entries[cache_index * 4 + attack_bucket][c];
+    // Cache keyed directly by (feature bucket, mirror) so that every entry
+    // stores features computed with identical indexing parameters.
+    let cache_index = bucket * 2 + usize::from(mirror);
+    let entry = &mut cache.entries[cache_index][c];
 
     // Diff the cached piece placement against the current board.
     let mut psq_add = [std::ptr::null(); MAX_ACTIVE_PSQ + 4];
@@ -783,20 +767,27 @@ fn refresh_perspective_cached_impl(
             n_add += 1;
         }
     }
-    // Compute child PSQ-only accumulation from cache entry + PSQ deltas.
-    simd::apply_rows_tiled(&entry.acc, &mut out.acc[c], &psq_add[..n_add], &psq_sub[..n_sub]);
-    simd::apply_psqt_tiled(
-        &entry.psqt,
-        &mut out.psqt[c],
-        &psqt_add[..n_add],
-        &psqt_sub[..n_sub],
-    );
-    entry.acc = out.acc[c];
-    entry.psqt = out.psqt[c];
+    // Update the cached PSQ-only accumulation in place.
+    simd::apply_rows_delta_inplace(&mut entry.acc, &psq_add[..n_add], &psq_sub[..n_sub]);
+    for k in 0..n_add {
+        let row = unsafe { &*psqt_add[k] };
+        let slice = unsafe { std::slice::from_raw_parts(row as *const i32, PSQT_BUCKETS) };
+        for j in 0..PSQT_BUCKETS {
+            entry.psqt[j] = entry.psqt[j].wrapping_add(slice[j]);
+        }
+    }
+    for k in 0..n_sub {
+        let row = unsafe { &*psqt_sub[k] };
+        let slice = unsafe { std::slice::from_raw_parts(row as *const i32, PSQT_BUCKETS) };
+        for j in 0..PSQT_BUCKETS {
+            entry.psqt[j] = entry.psqt[j].wrapping_sub(slice[j]);
+        }
+    }
     entry.pieces = pos.board;
     entry.piece_bb = pos.pieces();
 
-    // Add all active threat features.
+    // Combine the cached PSQ accumulation with all active threat features in a
+    // single tiled pass writing to `out`.
     let mut thr = [0u16; MAX_ACTIVE_THREAT];
     let nt = threat_active_indices_into(pos, perspective, mirror, &mut thr);
     let mut thr_acc = [std::ptr::null(); MAX_ACTIVE_THREAT];
@@ -811,8 +802,8 @@ fn refresh_perspective_cached_impl(
     for i in 0..nt {
         simd::prefetch_line(thr_acc[i]);
     }
-    simd::add_rows_inplace(&mut out.acc[c], &thr_acc[..nt]);
-    simd::add_psqt_inplace(&mut out.psqt[c], &thr_psqt[..nt]);
+    simd::apply_rows_tiled(&entry.acc, &mut out.acc[c], &thr_acc[..nt], &[]);
+    simd::apply_psqt_tiled(&entry.psqt, &mut out.psqt[c], &thr_psqt[..nt], &[]);
 }
 
 /// Cached full refresh of both perspectives.
@@ -1328,6 +1319,35 @@ mod tests {
             else { qn += 1; qsum += d.dirty_threats.len; }
         }
         println!("tactical: quiet avg {:.1} (n={}), capture avg {:.1} max {} (n={})", qsum as f64 / qn.max(1) as f64, qn, csum as f64 / cn.max(1) as f64, cmax, cn);
+    }
+
+    #[test]
+    #[ignore]
+    fn cached_refresh_matches_full() {
+        let raw_path = std::env::var("PIKAFISH_RAW").unwrap_or_else(|_| {
+            r"C:\Users\30938\AppData\Local\Temp\pikafish.raw.nnue".to_string()
+        });
+        let raw = std::fs::read(&raw_path).expect("raw net");
+        let net = LegacyNetwork::parse(&raw).expect("parse legacy net");
+        let mut cache = AccCache::new(&net);
+        let mut pos = Position::default();
+        pos.set("rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1").unwrap();
+        let mut rng = 0x2545F4914F6CDD1Du64;
+        for ply in 0..300 {
+            let full = derive_full(&net, &pos);
+            let cached = derive_full_cached(&net, &pos, &mut cache);
+            for c in 0..2 {
+                assert_eq!(cached.bucket[c], full.bucket[c], "bucket p{} at ply {} {}", c, ply, pos.fen());
+                assert_eq!(cached.mirror[c], full.mirror[c], "mirror p{} at ply {}", c, ply);
+                assert_eq!(cached.acc[c], full.acc[c], "acc p{} at ply {} fen {}", c, ply, pos.fen());
+                assert_eq!(cached.psqt[c], full.psqt[c], "psqt p{} at ply {} fen {}", c, ply, pos.fen());
+            }
+            let moves = crate::movegen::generate_legal(&pos);
+            if moves.is_empty() { break; }
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            let k = (rng.wrapping_mul(2685821657736338717) as usize) % moves.len();
+            pos.do_move(moves[k]);
+        }
     }
 
     #[test]

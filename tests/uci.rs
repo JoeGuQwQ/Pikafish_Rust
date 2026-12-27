@@ -297,6 +297,19 @@ fn missing_network_still_handshakes_and_refuses_search() {
 }
 
 #[test]
+fn infinite_search_can_be_stopped() {
+    let mut e = Engine::spawn();
+    e.send("position startpos");
+    e.send("go infinite");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    e.send("stop");
+    let lines = e.collect_until(|l| l.starts_with("bestmove "), 10_000);
+    let best = lines.iter().find(|l| l.starts_with("bestmove ")).unwrap();
+    assert_ne!(best.split_whitespace().nth(1).unwrap(), "0000");
+    e.quit();
+}
+
+#[test]
 fn extra_options_are_accepted_and_effective() {
     let mut e = Engine::spawn();
     for cmd in [
