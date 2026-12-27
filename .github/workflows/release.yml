@@ -1,0 +1,202 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: windows-x86_64
+            bin: pikafish-rust.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: linux-x86_64
+            bin: pikafish-rust
+            native_linux: true
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            artifact: linux-aarch64
+            bin: pikafish-rust
+          - os: macos-latest
+            target: universal
+            artifact: macos-universal
+            bin: pikafish-rust
+          - os: ubuntu-latest
+            target: aarch64-linux-android
+            artifact: android-aarch64
+            bin: pikafish-rust
+            android: true
+          - os: ubuntu-latest
+            target: x86_64-linux-android
+            artifact: android-x86_64
+            bin: pikafish-rust
+            android: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'universal' && 'x86_64-apple-darwin,aarch64-apple-darwin' || matrix.target }}
+
+      - name: Test (Linux x86_64)
+        if: matrix.native_linux
+        run: cargo test --release
+
+      - name: Build (Windows / Linux x86_64)
+        if: matrix.target == 'x86_64-pc-windows-msvc' || matrix.native_linux
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build (Linux aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          cargo build --release --target aarch64-unknown-linux-gnu
+
+      - name: Build (macOS universal)
+        if: matrix.target == 'universal'
+        run: |
+          cargo build --release --target x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/pikafish-rust \
+            target/x86_64-apple-darwin/release/pikafish-rust \
+            target/aarch64-apple-darwin/release/pikafish-rust
+          lipo -info dist/pikafish-rust
+          file dist/pikafish-rust
+
+      - name: Build (Android arm64-v8a / x86_64)
+        if: matrix.android
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            SDKMGR="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1 || true)"
+            if [ -n "$SDKMGR" ]; then
+              yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+              "$SDKMGR" "ndk;27.0.12077973" >/dev/null
+            fi
+            NDK="$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          echo "Using NDK: $NDK"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ABI_API=21
+          for a in 21 24 23 26 27; do
+            if [ -x "$TC/aarch64-linux-android$a-clang" ]; then ABI_API=$a; break; fi
+          done
+          echo "Using Android API level $ABI_API"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/aarch64-linux-android${ABI_API}-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TC/x86_64-linux-android${ABI_API}-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$TC/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_AR="$TC/llvm-ar"
+          cargo build --release --target ${{ matrix.target }}
+
+      - name: Collect artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.target }}" = "universal" ]; then
+            # already produced dist/pikafish-rust
+            true
+          elif [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          elif [ "${{ matrix.android }}" = "true" ]; then
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          else
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          fi
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.bin }}
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble release folder
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          if [[ ! "$VERSION" =~ ^v ]]; then VERSION="dev"; fi
+          OUT="pikafish-rust-${VERSION}"
+          mkdir -p "$OUT/windows-x86_64" "$OUT/linux-x86_64" "$OUT/linux-aarch64" \
+                   "$OUT/macos-universal" "$OUT/android-aarch64" "$OUT/android-x86_64"
+          cp pikafish.nnue LICENSE Copying.txt README.md "$OUT/"
+          cp artifacts/windows-x86_64/pikafish-rust.exe "$OUT/windows-x86_64/"
+          cp artifacts/linux-x86_64/pikafish-rust "$OUT/linux-x86_64/"
+          cp artifacts/linux-aarch64/pikafish-rust "$OUT/linux-aarch64/"
+          cp artifacts/macos-universal/pikafish-rust "$OUT/macos-universal/"
+          cp artifacts/android-aarch64/pikafish-rust "$OUT/android-aarch64/"
+          cp artifacts/android-x86_64/pikafish-rust "$OUT/android-x86_64/"
+          chmod +x "$OUT"/linux-x86_64/pikafish-rust "$OUT"/linux-aarch64/pikafish-rust \
+                   "$OUT"/macos-universal/pikafish-rust "$OUT"/android-aarch64/pikafish-rust \
+                   "$OUT"/android-x86_64/pikafish-rust
+          head -40 README.md > /dev/null
+          zip -r "pikafish-rust-${VERSION}.zip" "$OUT"
+          tar czf "pikafish-rust-${VERSION}.tar.gz" "$OUT"
+          sha256sum "pikafish-rust-${VERSION}.zip" "pikafish-rust-${VERSION}.tar.gz" > checksums.txt
+          ls -la
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          cat > release-notes.md <<EOF
+          Pikafish-Rust ${VERSION}
+
+          Pure Rust xiangqi engine compatible with the external Pikafish NNUE network \`pikafish.nnue\`.
+
+          The release archive unpacks to a single folder \`pikafish-rust-${VERSION}/\` containing:
+          - \`pikafish.nnue\` (default NNUE network)
+          - \`LICENSE\` / \`Copying.txt\` (GNU GPL v3) and \`README.md\`
+          - \`windows-x86_64/pikafish-rust.exe\` (x86_64 Windows; also runs on Windows on ARM via x64 emulation)
+          - \`linux-x86_64/pikafish-rust\`
+          - \`linux-aarch64/pikafish-rust\`
+          - \`macos-universal/pikafish-rust\` (x86_64 + arm64 universal binary)
+          - \`android-aarch64/pikafish-rust\` (arm64-v8a)
+          - \`android-x86_64/pikafish-rust\`
+
+          Run the engine from the folder that contains \`pikafish.nnue\` (or set \`EvalFile\`).
+
+          Linux binaries require glibc; Android binaries target API level ${ABI_API:-21} and above.
+          EOF
+          gh release create "$VERSION" \
+            --title "Pikafish-Rust ${VERSION}" \
+            --notes-file release-notes.md \
+            "pikafish-rust-${VERSION}.zip" \
+            "pikafish-rust-${VERSION}.tar.gz" \
+            checksums.txt

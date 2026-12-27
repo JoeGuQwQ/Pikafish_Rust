@@ -1,168 +1,100 @@
-<div align="center">
+# Pikafish-Rust
 
-  [![Pikafish][pikafish-logo]][website-link]
+纯 Rust 实现的中国象棋引擎，兼容 Pikafish 的 UCI 协议与外部 NNUE 权重 `pikafish.nnue`。零第三方运行时依赖（仅 `std`），stable Rust，可在 Windows / Linux / macOS / Android 上以标量或运行时检测的 AVX2 后端运行。
 
+## 特性
 
-  <h3>Pikafish</h3>
+- **棋规与走法**：90 格位棋盘（`u128` 位图）、预计算攻击表、增量 Zobrist、合法着法生成与 make/unmake；完整处理九宫、河界、马腿、象眼、炮架、将帅照面、应将、困毙/将死，以及重复局面、长将/长捉、60 回合与子力不足和棋判定。
+- **NNUE**：支持现有 `pikafish.nnue`（HalfKAv2_hm + FullThreats，16 层栈，LEB128 权重段，`OutputScale=16`）的严格结构校验、自实现 Zstd 解压、双视角增量累加器（带完整刷新回退）与 AVX2/标量一致的内核。
+- **搜索**：迭代加深 PVS、渴望窗口、置换表（分片互斥、代际老化、`Hash` 可调、`hashfull`）、静态搜索、将军延伸、空着裁剪、后期着法缩减、置换表/杀手/历史/反击着法排序、MultiPV、单线程或 Lazy SMP 多线程（`Threads`）。规则判定先于置换表截断；固定深度/节点单线程结果确定。
+- **UCI 接口**：兼容基线命令与选项默认值，新增 `EvalFile` 以加载同架构的新权重；权重重载是事务性的（搜索中拒绝、失败保留原网络）；无有效权重时仍完成握手并明确拒绝搜索（`bestmove 0000`）；畸形输入只返回 `info string` 错误，不 panic。
+- **架构扩展**：`src/eval/nnue/` 下按架构适配层组织，`ARCHITECTURE_LOADERS` 注册入口按文件内容自动识别网络；新增架构步骤见 [docs/NNUE_ARCHITECTURE.md](docs/NNUE_ARCHITECTURE.md)。
 
-  A free and strong UCI xiangqi engine.
-  <br>
-  <strong>[Explore Pikafish docs »][wiki-link]</strong>
-  <br>
-  <br>
-  [Report bug][issue-link]
-  ·
-  [Open a discussion][discussions-link]
-  ·
-  [Discord][discord-link]
-  ·
-  [Blog][website-blog-link]
+## 构建
 
-  [![Build][build-badge]][build-link]
-  [![License][license-badge]][license-link]
-  [![RuleBook][rulebook-badge]][rulebook-link]
-  <br>
-  [![Release][release-badge]][release-link]
-  [![Commits][commits-badge]][commits-link]
-  <br>
-  [![Website][website-badge]][website-link]
-  [![Fishtest][fishtest-badge]][fishtest-link]
-  [![Discord][discord-badge]][discord-link]
+需要 stable Rust（`cargo`）。仓库根目录已包含默认权重 `pikafish.nnue`。
 
-</div>
-
-## Overview
-
-[Pikafish][website-link] is a **free and strong UCI xiangqi engine** derived from
-[Stockfish][stockfish-link] that analyzes xiangqi positions and computes the optimal moves.
-
-Pikafish **does not include a graphical user interface** (GUI) that is required
-to display a chessboard and to make it easy to input moves. These GUIs are
-developed independently from Pikafish and are available online. **Read the
-documentation for your GUI** of choice for information about how to use
-Pikafish with it.
-
-See also the Pikafish [documentation][wiki-usage-link] for further usage help.
-
-## Files
-
-This distribution of Pikafish consists of the following files:
-
-  * [README.md][readme-link], the file you are currently reading.
-
-  * [Copying.txt][license-link], a text file containing the GNU General Public
-    License version 3.
-
-  * [AUTHORS][authors-link], a text file with the list of authors for the official Pikafish project.
-
-  * [src][src-link], a subdirectory containing the full source code, including a
-    Makefile that can be used to compile Pikafish on Unix-like systems.
-
-  * a file with the .nnue extension, storing the neural network for the NNUE
-    evaluation.
-
-## Contributing
-
-__See [Contributing Guide](./CONTRIBUTING.md).__
-
-### Donating hardware
-
-Improving Pikafish requires a massive amount of testing. You can donate your
-hardware resources by installing the [Fishtest Worker][worker-link] and viewing
-the current tests on [Fishtest][fishtest-link].
-
-### Improving the code
-
-In the [chessprogramming wiki][programming-link], many techniques used in
-Pikafish are explained with a lot of background information.
-The [section on Stockfish][programmingsf-link] describes many features
-and techniques used by Stockfish. However, it is generic rather than
-focused on Stockfish's precise implementation.
-
-The engine testing is done on [Fishtest][fishtest-link].
-If you want to help improve Pikafish, please read this [guideline][guideline-link]
-first, where the basics of Pikafish development are explained.
-
-Discussions about Pikafish take place these days mainly in the Pikafish
-[Discord server][discord-link]. This is also the best place to ask questions
-about the codebase and how to improve it.
-
-
-## Compiling Pikafish
-
-Pikafish has support for 32 or 64-bit CPUs, certain hardware instructions,
-big-endian machines such as Power PC, and other platforms.
-
-On Unix-like systems, it should be easy to compile Pikafish directly from the
-source code with the included Makefile in the folder `src`. In general, it is
-recommended to run `make help` to see a list of make targets with corresponding
-descriptions.
-
-```
-cd src
-make -j profile-build
+```sh
+cargo build --release
+# 产物：target/release/pikafish-rust（Windows 为 pikafish-rust.exe）
 ```
 
-Detailed compilation instructions for all platforms can be found in our
-[documentation][wiki-compile-link]. Our wiki also has information about
-the [UCI commands][wiki-uci-link] supported by Pikafish.
+零第三方 crate：`Cargo.toml` 不含 `[dependencies]`。核心（规则、搜索、NNUE 推理）为安全代码，`unsafe` 仅限 `src/eval/nnue/simd.rs` 中的 AVX2 内核（带运行时检测与标量回退）。
 
-## Terms of use
+## 运行
 
-### GNU General Public License version 3
+```sh
+./pikafish-rust                     # 交互式 UCI 会话
+./pikafish-rust "position startpos" "go depth 10"  # 一次性命令（同基线）
+```
 
-Pikafish is free and distributed under the
-[**GNU General Public License version 3**][license-link] (GPL v3). Essentially,
-this means you are free to do almost exactly what you want with the program,
-including distributing it among your friends, making it available for download
-from your website, selling it (either by itself or as part of some bigger
-software package), or using it as the starting point for a software project of
-your own.
+常用 UCI 片段：
 
-The only real limitation is that whenever you distribute Pikafish in some way,
-you MUST always include the license and the full source code (or a pointer to
-where the source code can be found) to generate the exact binary you are
-distributing. If you make any changes to the source code, these changes must
-also be made available under GPL v3.
+```text
+uci
+isready
+position startpos moves h2e2 h9g7
+go depth 12
+```
 
-## Acknowledgements
+权重查找顺序：当前工作目录 → 可执行文件目录；默认文件名 `pikafish.nnue`。可用 `setoption name EvalFile value <路径>` 切换到同架构的其它权重文件（绝对路径，或相对调用时工作目录）。
 
-Pikafish uses neural networks trained on [data provided by the Pika Xiangqi Zero
-project][px0-data-link], which is made available under the [Open Database License][odbl-link] (ODbL).
+### UCI 选项
 
-[authors-link]:			https://github.com/official-pikafish/Pikafish/blob/master/AUTHORS
-[build-badge]:			https://img.shields.io/github/actions/workflow/status/official-pikafish/Pikafish/pikafish.yml?branch=master&style=for-the-badge&label=pikafish&logo=github
-[build-link]:				https://github.com/official-pikafish/Pikafish/actions/workflows/pikafish.yml
-[commits-badge]:		https://img.shields.io/github/commits-since/official-pikafish/Pikafish/latest?style=for-the-badge
-[commits-link]:			https://github.com/official-pikafish/Pikafish/commits/master
-[discord-badge]:			https://img.shields.io/discord/1013130558089478144?style=for-the-badge&label=discord&logo=Discord
-[discord-link]:			https://discord.com/invite/uSb3RXb7cY
-[discussions-link]:   https://github.com/official-pikafish/Pikafish/discussions/new
-[fishtest-badge]:			https://img.shields.io/website?style=for-the-badge&down_color=red&down_message=Offline&label=Fishtest&up_color=success&up_message=Online&url=https://test.pikafish.org
-[fishtest-link]:			https://test.pikafish.org
-[guideline-link]:			https://github.com/glinscott/fishtest/wiki/Creating-my-first-test
-[issue-link]:         https://github.com/official-pikafish/Pikafish/issues/new?assignees=&labels=&template=BUG-REPORT.yml
-[license-badge]:			https://img.shields.io/github/license/official-pikafish/Pikafish?style=for-the-badge&label=license&color=success
-[license-link]:			https://github.com/official-pikafish/Pikafish/blob/master/Copying.txt
-[pikafish-logo]:			https://pikafish.org/assets/logo_256.png
-[programming-link]:		https://www.chessprogramming.org/Main_Page
-[programmingsf-link]:	https://www.chessprogramming.org/Stockfish
-[qqgroup-link]:			https://jq.qq.com/?_wv=1027&k=FORWUh4W
-[readme-link]:			https://github.com/official-pikafish/Pikafish/blob/master/README.md
-[release-badge]:			https://img.shields.io/github/v/release/official-pikafish/Pikafish?style=for-the-badge&label=official%20release
-[release-link]:			https://github.com/official-pikafish/Pikafish/releases/latest
-[rulebook-badge]:		https://img.shields.io/badge/computer%20rule-20B2AA?style=for-the-badge&logo=mdbook
-[rulebook-link]:			https://pikafish.org/rule.html
-[src-link]:				https://github.com/official-pikafish/Pikafish/tree/master/src
-[stockfish-link]:			https://github.com/official-stockfish/Stockfish
-[uci-link]:				https://backscattering.de/chess/uci/
-[website-badge]:		https://img.shields.io/website?style=for-the-badge&down_color=red&down_message=Offline&label=website&up_color=success&up_message=Online&url=https://pikafish.org
-[website-link]:			https://pikafish.org
-[website-blog-link]:  https://pikafish.org/
-[wiki-link]:          https://github.com/official-pikafish/Pikafish/wiki
-[wiki-compile-link]:  https://github.com/official-pikafish/Pikafish/wiki/Compiling-from-source
-[wiki-uci-link]:      https://github.com/official-pikafish/Pikafish/wiki/UCI-&-Commands
-[wiki-usage-link]:    https://github.com/official-pikafish/Pikafish/wiki/Download-and-usage
-[worker-link]:			https://github.com/xyztnecniV/yolo
-[px0-data-link]:      https://www.kaggle.com/datasets/pikacat/px0data
-[odbl-link]:          https://opendatacommons.org/licenses/odbl/odbl-10.txt
+| 选项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| Debug Log File | string | 空 | 将收到的 UCI 命令追加写入日志文件 |
+| NumaPolicy | string | auto | 兼容基线选项（本实现不绑定 NUMA 节点） |
+| Threads | spin | 1（1..1024） | 主线程 + Lazy SMP 辅助线程，共享置换表 |
+| Hash | spin | 16（1..1048576） | 置换表大小（MiB） |
+| Clear Hash | button | - | 清空置换表 |
+| Ponder | check | false | 为 `go ponder` 预留加时 |
+| MultiPV | spin | 1（1..128） | 输出前 N 条 PV |
+| Move Overhead | spin | 10（0..5000） | 时间管理预留开销（ms） |
+| nodestime | spin | 0（0..10000） | 以节点近似时间（每毫秒节点数） |
+| UCI_ShowWDL | check | false | 在 `info` 中附加 `wdl` |
+| EvalFile | string | pikafish.nnue | 加载指定权重文件（新增） |
+
+### 命令
+
+`uci`、`setoption`、`go`（`searchmoves`、`wtime/btime/winc/binc/movestogo`、`depth`、`nodes`、`movetime`、`mate`、`perft`、`infinite`、`ponder`）、`position`（`startpos`/`fen` + `moves`）、`ucinewgame`、`isready`、`stop`、`ponderhit`、`quit`、`flip`、`bench`（`speedtest` 别名）、`d`、`eval`、`compiler`、`export_net`、`help`/`license`。
+
+## 测试
+
+```sh
+cargo test --release
+```
+
+- 单元测试：攻击表、走法生成与 perft（起始局面 44 / 1920 / 79666 / 3290240）、FEN 往返、将帅照面、重复/60 回合/子力不足、Zobrist、置换表、NNUE 特征偏移（PSQ 689、威胁 45547）、LEB128、Zstd 自测、SIMD 与标量一致性。
+- 集成测试（`tests/uci.rs`）：启动真实二进制验证握手与选项、perft、搜索结果合法性/PV、固定深度确定性、EvalFile 事务性、畸形输入容错、无权重降级、MultiPV/Threads。
+- 可选真实权重测试（需要解压后的权重 `pikafish.raw.nnue`，默认在系统临时目录或 `PIKAFISH_RAW` 指定）：
+  ```sh
+  cargo test --release -- --ignored
+  ```
+  覆盖真实网络解析、随机对局中增量累加器与完整刷新逐节点一致、评估对称性等。
+
+## 发布包
+
+GitHub Releases 由 `.github/workflows/release.yml` 在推送 `v*` 标签后自动构建并发布。资产为单个压缩包（`.zip` 与 `.tar.gz`），解压后目录包含：
+
+```text
+pikafish-rust-<version>/
+  pikafish.nnue            # 默认权重
+  LICENSE / Copying.txt    # GPLv3
+  README.md
+  windows-x86_64/pikafish-rust.exe
+  linux-x86_64/pikafish-rust
+  linux-aarch64/pikafish-rust
+  macos-universal/pikafish-rust     # x86_64 + arm64 通用二进制
+  android-aarch64/pikafish-rust     # arm64-v8a
+  android-x86_64/pikafish-rust
+```
+
+## 文档
+
+- [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md)：相对参考仓库的改进说明、采纳/未采纳项与基准数据。
+- [docs/NNUE_ARCHITECTURE.md](docs/NNUE_ARCHITECTURE.md)：NNUE 架构接入指南。
+
+## 许可
+
+GNU General Public License v3.0（见 `LICENSE` / `Copying.txt`）。本项目是对 Gumingjie0312/Pikafish_Rust / Pikafish（基于 Stockfish 的象棋引擎）的纯 Rust 重写。

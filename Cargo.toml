@@ -1,0 +1,20 @@
+[package]
+name = "pikafish-rust"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust Chinese chess engine compatible with Pikafish NNUE networks"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "pikafish_rust"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pikafish-rust"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

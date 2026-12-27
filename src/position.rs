@@ -1,0 +1,1590 @@
+//! Xiangqi position representation with make/unmake and rule adjudication.
+
+use crate::attacks::*;
+use crate::bitboard::*;
+use crate::types::*;
+use crate::zobrist;
+
+pub const MAX_HIST: usize = 512;
+pub const FILTER_SIZE: usize = 1 << 14;
+
+#[derive(Clone, Copy)]
+pub struct StateInfo {
+    // Copied on move
+    pub pawn_key: Key,
+    pub minor_piece_key: Key,
+    pub non_pawn_key: [Key; 2],
+    pub major_material: [Value; 2],
+    pub check10: [i32; 2],
+    pub rule60: i32,
+    pub rep_window: i32,
+
+    // Recalculated on move
+    pub key: Key,
+    pub checkers_bb: Bitboard,
+    pub blockers_for_king: [Bitboard; 2],
+    pub pinners: [Bitboard; 2],
+    pub check_squares: [Bitboard; 8],
+    pub captured_piece: u8,
+    pub mv: Move,
+    pub piece_placement: [u8; 45],
+}
+
+impl Default for StateInfo {
+    fn default() -> Self {
+        StateInfo {
+            pawn_key: 0,
+            minor_piece_key: 0,
+            non_pawn_key: [0; 2],
+            major_material: [0; 2],
+            check10: [0; 2],
+            rule60: 0,
+            rep_window: 0,
+            key: 0,
+            checkers_bb: 0,
+            blockers_for_king: [0; 2],
+            pinners: [0; 2],
+            check_squares: [0; 8],
+            captured_piece: NO_PIECE,
+            mv: Move::NONE,
+            piece_placement: [0; 45],
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Position {
+    pub board: [u8; 90],
+    pub by_type_bb: [Bitboard; 8],
+    pub by_color_bb: [Bitboard; 2],
+    pub piece_count: [i32; 16],
+    pub game_ply: i32,
+    pub side_to_move: Color,
+    pub filter: Vec<u8>,
+    pub id_board: [i32; 90],
+    pub state_idx: usize,
+    pub state_infos: Box<[StateInfo; MAX_HIST]>,
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Position {
+            board: [NO_PIECE; 90],
+            by_type_bb: [0; 8],
+            by_color_bb: [0; 2],
+            piece_count: [0; 16],
+            game_ply: 0,
+            side_to_move: Color::White,
+            filter: vec![0u8; FILTER_SIZE],
+            id_board: [0; 90],
+            state_idx: 0,
+            state_infos: Box::new([StateInfo::default(); MAX_HIST]),
+        }
+    }
+}
+
+fn pack_pieces(board: &[u8; 90]) -> [u8; 45] {
+    let mut p = [0u8; 45];
+    for k in 0..45 {
+        p[k] = board[k] | (board[k + 45] << 4);
+    }
+    p
+}
+
+/// Valid squares for each piece (identical table in both HalfKAv2_hm and K6H4).
+pub fn valid_bb(pc: u8) -> Bitboard {
+    match pc {
+        W_ROOK | B_ROOK | W_CANNON | B_CANNON | W_KNIGHT | B_KNIGHT => HALF_BB[0] | HALF_BB[1],
+        W_ADVISOR => ((RANK0_BB | RANK2_BB) & (FILE_D_BB | FILE_F_BB)) | (RANK1_BB & FILE_E_BB),
+        B_ADVISOR => ((RANK7_BB | RANK9_BB) & (FILE_D_BB | FILE_F_BB)) | (RANK8_BB & FILE_E_BB),
+        W_PAWN => PAWN_BB[0],
+        B_PAWN => PAWN_BB[1],
+        W_BISHOP => ((RANK0_BB | RANK4_BB) & (FILE_C_BB | FILE_G_BB))
+            | (RANK2_BB & (FILE_A_BB | FILE_E_BB | FILE_I_BB)),
+        B_BISHOP => ((RANK5_BB | RANK9_BB) & (FILE_C_BB | FILE_G_BB))
+            | (RANK7_BB & (FILE_A_BB | FILE_E_BB | FILE_I_BB)),
+        W_KING => HALF_BB[0] & PALACE & !FILE_F_BB,
+        B_KING => HALF_BB[1] & PALACE,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn more_than_one_bb(b: Bitboard) -> bool {
+    b & b.wrapping_sub(1) != 0
+}
+
+impl Position {
+    // ---------- accessors ----------
+
+    #[inline(always)]
+    pub fn st(&self) -> &StateInfo {
+        &self.state_infos[self.state_idx]
+    }
+
+    #[inline(always)]
+    pub fn piece_on(&self, s: usize) -> u8 {
+        self.board[s]
+    }
+
+    #[inline(always)]
+    pub fn pieces(&self) -> Bitboard {
+        self.by_type_bb[0]
+    }
+    #[inline(always)]
+    pub fn pieces_type(&self, pt: u8) -> Bitboard {
+        self.by_type_bb[pt as usize]
+    }
+    #[inline(always)]
+    pub fn pieces_color(&self, c: Color) -> Bitboard {
+        self.by_color_bb[c.index()]
+    }
+    #[inline(always)]
+    pub fn pieces_color_type(&self, c: Color, pt: u8) -> Bitboard {
+        self.by_color_bb[c.index()] & self.by_type_bb[pt as usize]
+    }
+    #[inline(always)]
+    pub fn count_color_type(&self, c: Color, pt: u8) -> i32 {
+        self.piece_count[make_piece(c, pt) as usize]
+    }
+    #[inline(always)]
+    pub fn count_type(&self, pt: u8) -> i32 {
+        self.piece_count[make_piece(Color::White, pt) as usize]
+            + self.piece_count[make_piece(Color::Black, pt) as usize]
+    }
+    #[inline(always)]
+    pub fn king_square(&self, c: Color) -> usize {
+        let b = self.pieces_color_type(c, KING);
+        lsb(b)
+    }
+
+    #[inline(always)]
+    pub fn checkers(&self) -> Bitboard {
+        self.st().checkers_bb
+    }
+    #[inline(always)]
+    pub fn major_material(&self, c: Color) -> Value {
+        self.st().major_material[c.index()]
+    }
+    #[inline(always)]
+    pub fn total_major_material(&self) -> Value {
+        self.st().major_material[0] + self.st().major_material[1]
+    }
+    #[inline(always)]
+    pub fn rule60_count(&self) -> i32 {
+        self.st().rule60
+    }
+    #[inline(always)]
+    pub fn game_ply(&self) -> i32 {
+        self.game_ply
+    }
+    #[inline(always)]
+    pub fn side_to_move(&self) -> Color {
+        self.side_to_move
+    }
+    #[inline(always)]
+    pub fn key(&self) -> Key {
+        let k = self.st().key;
+        self.adjust_key60::<false>(k)
+    }
+    #[inline]
+    pub fn adjust_key60<const AFTER_MOVE: bool>(&self, k: Key) -> Key {
+        let st = self.st();
+        let limit = 14 - (AFTER_MOVE as i32);
+        let mut key = k;
+        if st.rule60 >= limit {
+            key ^= make_key(((st.rule60 - limit) / 8) as u64) << 1;
+        }
+        if self.filter[(k & (FILTER_SIZE as u64 - 1)) as usize] != 0 {
+            key ^= make_key(14) << 1;
+        }
+        key
+    }
+    #[inline(always)]
+    pub fn pawn_key(&self) -> Key {
+        self.st().pawn_key ^ (self.side_to_move as u64)
+    }
+    #[inline(always)]
+    pub fn minor_piece_key(&self) -> Key {
+        self.st().minor_piece_key ^ (self.side_to_move as u64)
+    }
+    #[inline(always)]
+    pub fn non_pawn_key(&self, c: Color) -> Key {
+        self.st().non_pawn_key[c.index()] ^ (self.side_to_move as u64)
+    }
+    #[inline(always)]
+    pub fn empty(&self, s: usize) -> bool {
+        self.board[s] == NO_PIECE
+    }
+    #[inline(always)]
+    pub fn capture(&self, m: Move) -> bool {
+        !self.empty(m.to_sq())
+    }
+    #[inline(always)]
+    pub fn moved_piece(&self, m: Move) -> u8 {
+        self.board[m.from_sq()]
+    }
+    #[inline(always)]
+    pub fn captured_piece(&self) -> u8 {
+        self.st().captured_piece
+    }
+    #[inline(always)]
+    pub fn blockers_for_king(&self, c: Color) -> Bitboard {
+        self.st().blockers_for_king[c.index()]
+    }
+    #[inline(always)]
+    pub fn pinners(&self, c: Color) -> Bitboard {
+        self.st().pinners[c.index()]
+    }
+    #[inline(always)]
+    pub fn check_squares(&self, pt: u8) -> Bitboard {
+        self.st().check_squares[pt as usize]
+    }
+
+    // ---------- piece placement ----------
+
+    pub fn put_piece(&mut self, pc: u8, s: usize) {
+        self.board[s] = pc;
+        self.by_type_bb[0] |= square_bb(s);
+        self.by_type_bb[type_of(pc) as usize] |= square_bb(s);
+        self.by_color_bb[color_of(pc).index()] |= square_bb(s);
+        self.piece_count[pc as usize] += 1;
+        self.piece_count[make_piece(color_of(pc), 0) as usize] += 1;
+    }
+
+    pub fn remove_piece(&mut self, s: usize) {
+        let pc = self.board[s];
+        self.by_type_bb[0] ^= square_bb(s);
+        self.by_type_bb[type_of(pc) as usize] ^= square_bb(s);
+        self.by_color_bb[color_of(pc).index()] ^= square_bb(s);
+        self.board[s] = NO_PIECE;
+        self.piece_count[pc as usize] -= 1;
+        self.piece_count[make_piece(color_of(pc), 0) as usize] -= 1;
+    }
+
+    #[inline]
+    pub fn move_piece(&mut self, from: usize, to: usize) {
+        let pc = self.board[from];
+        let from_to = square_bb(from) | square_bb(to);
+        self.by_type_bb[0] ^= from_to;
+        self.by_type_bb[type_of(pc) as usize] ^= from_to;
+        self.by_color_bb[color_of(pc).index()] ^= from_to;
+        self.board[from] = NO_PIECE;
+        self.board[to] = pc;
+    }
+
+    // ---------- FEN ----------
+
+    pub fn set(&mut self, fen_str: &str) -> Result<(), String> {
+        *self = Position::default();
+
+        let mut it = fen_str.chars().peekable();
+        let mut file = 0usize;
+        let mut rank = 9i32;
+        let mut num_pieces = 0;
+
+        // 1. Piece placement
+        loop {
+            let ch = match it.next() {
+                Some(c) => c,
+                None => return Err("Invalid FEN. Unexpected end of stream.".into()),
+            };
+            if ch.is_whitespace() {
+                break;
+            }
+            if ch.is_ascii_digit() {
+                let d = ch as i32 - '0' as i32;
+                if !(1..=9).contains(&d) {
+                    return Err("Invalid FEN. Invalid number of squares to skip.".into());
+                }
+                file += d as usize;
+                if file > FILE_NB {
+                    return Err("Invalid FEN. Invalid file reached.".into());
+                }
+            } else if ch == '/' {
+                if file != FILE_NB {
+                    return Err(
+                        "Invalid FEN. Trying to end rank when not at the end of it.".into()
+                    );
+                }
+                rank -= 1;
+                file = 0;
+                if rank < 0 {
+                    return Err("Invalid FEN. Invalid rank reached.".into());
+                }
+            } else {
+                if file >= FILE_NB {
+                    return Err("Invalid FEN. Invalid file reached.".into());
+                }
+                let pc = match piece_from_char(ch) {
+                    Some(p) => p,
+                    None => return Err(format!("Invalid FEN. Invalid piece: {}", ch)),
+                };
+                num_pieces += 1;
+                if num_pieces > 32 {
+                    return Err("Invalid FEN. More than 32 pieces on the board.".into());
+                }
+                self.put_piece(pc, make_square(file, rank as usize));
+                file += 1;
+            }
+        }
+        if rank != 0 || file != FILE_NB {
+            return Err("Invalid FEN. Board state encoding ended but cursor not at end.".into());
+        }
+        if self.count_color_type(Color::White, KING) != 1 || self.count_color_type(Color::Black, KING) != 1
+        {
+            return Err("Unsupported position. Incorrect number of kings.".into());
+        }
+
+        let max_pieces = [0i32, 2, 2, 2, 5, 2, 2, 1];
+        let names = ["", "rook", "advisor", "cannon", "pawn", "knight", "bishop", "king"];
+        for c in [Color::White, Color::Black] {
+            let who = if c == Color::White { "WHITE" } else { "BLACK" };
+            for pt in [ROOK, ADVISOR, CANNON, PAWN, KNIGHT, BISHOP] {
+                if self.count_color_type(c, pt) > max_pieces[pt as usize] {
+                    return Err(format!(
+                        "Unsupported position. {} has more than {} {}s.",
+                        who, max_pieces[pt as usize], names[pt as usize]
+                    ));
+                }
+            }
+            for pt in [ADVISOR, PAWN, BISHOP, KING] {
+                let mut allowed = valid_bb(make_piece(c, pt));
+                // The NNUE mirroring feature does not allow white king on the right flank.
+                if c == Color::White && pt == KING {
+                    allowed = HALF_BB[0] & PALACE;
+                }
+                if self.pieces_color_type(c, pt) & !allowed != 0 {
+                    return Err(format!(
+                        "Unsupported position. {} {}(s) on invalid positions.",
+                        who, names[pt as usize]
+                    ));
+                }
+            }
+        }
+
+        // 2. Active colour
+        let side = match it.next() {
+            Some(c) => c,
+            None => return Err("Invalid FEN. Unexpected end of stream.".into()),
+        };
+        if side != 'w' && side != 'b' {
+            return Err(format!("Invalid FEN. Invalid side to move: {}", side));
+        }
+        self.side_to_move = if side == 'w' { Color::White } else { Color::Black };
+        match it.next() {
+            None => {
+                // FEN ends right after the side to move; use defaults for the rest.
+                self.apply_fen_tail("")?;
+                return self.finish_fen_setup();
+            }
+            Some(c) if c.is_whitespace() => {}
+            Some(_) => {
+                return Err("Invalid FEN. Expected whitespace after side to move.".into());
+            }
+        }
+
+        // Remaining fields: castling (ignored), rule60, fullmove.
+        let tail: String = it.collect();
+        self.apply_fen_tail(&tail)?;
+        self.finish_fen_setup()
+    }
+
+    fn apply_fen_tail(&mut self, tail: &str) -> Result<(), String> {
+        let mut fields = tail.split_whitespace();
+        // Two ignored fields (castling placeholders), same as the reference format "- -".
+        let _castling = fields.next();
+        let _castling2 = fields.next();
+        let rule60: i32 = match fields.next() {
+            Some(v) => v
+                .parse::<i32>()
+                .map_err(|_| "Invalid FEN. Invalid halfmove clock.".to_string())?,
+            None => 0,
+        };
+        let fullmove: i32 = match fields.next() {
+            Some(v) => v
+                .parse::<i32>()
+                .map_err(|_| "Invalid FEN. Invalid fullmove number.".to_string())?,
+            None => 1,
+        };
+        if !(0..=119).contains(&rule60) {
+            return Err("Unsupported position. Rule60 counter out of range.".into());
+        }
+        if !(0..=100000).contains(&fullmove) {
+            return Err("Unsupported position. Game ply out of range.".into());
+        }
+        self.game_ply = (2 * (fullmove - 1)).max(0) + (self.side_to_move == Color::Black) as i32;
+        self.state_infos[0].rule60 = rule60;
+        self.state_infos[0].check10 = [0, 0];
+        self.state_infos[0].rep_window = 0;
+        Ok(())
+    }
+
+    fn finish_fen_setup(&mut self) -> Result<(), String> {
+        self.set_state();
+        // Same rule as the reference: the side NOT to move must not be in check
+        // (i.e. the side to move must not be able to capture the opponent king).
+        let opp_king = self.king_square(self.side_to_move.flip());
+        if self.checkers_to(self.side_to_move, opp_king, self.pieces()) != 0 {
+            return Err("Unsupported position. King can be captured.".into());
+        }
+        Ok(())
+    }
+
+    pub fn fen(&self) -> String {
+        let mut out = String::new();
+        for r in (0..=9).rev() {
+            let mut empty = 0;
+            for f in 0..9 {
+                let sq = make_square(f, r);
+                if self.empty(sq) {
+                    empty += 1;
+                } else {
+                    if empty > 0 {
+                        out.push((b'0' + empty) as char);
+                        empty = 0;
+                    }
+                    out.push(PIECE_TO_CHAR[self.board[sq] as usize]);
+                }
+            }
+            if empty > 0 {
+                out.push((b'0' + empty) as char);
+            }
+            if r != 0 {
+                out.push('/');
+            }
+        }
+        out.push_str(if self.side_to_move == Color::White { " w " } else { " b " });
+        out.push_str("- - ");
+        let st = self.st();
+        out.push_str(&format!(
+            "{} {}",
+            st.rule60,
+            1 + (self.game_ply - (self.side_to_move == Color::Black) as i32) / 2
+        ));
+        out
+    }
+
+    // ---------- state setup ----------
+
+    fn set_state(&mut self) {
+        let mut key = self.side_to_move as u64;
+        let mut pawn_key = 0u64;
+        let mut minor_piece_key = 0u64;
+        let mut non_pawn_key = [0u64; 2];
+        let mut major_material = [0i32; 2];
+
+        let mut b = self.pieces();
+        while b != 0 {
+            let s = pop_lsb(&mut b);
+            let pc = self.board[s];
+            let pt = type_of(pc);
+            let c = color_of(pc);
+            let k = zobrist::psq(pc, s);
+            key ^= k;
+            if pt == PAWN {
+                pawn_key ^= k;
+            } else {
+                non_pawn_key[c.index()] ^= k;
+                if pt != KING && (pt & 1) != 0 {
+                    major_material[c.index()] += PIECE_VALUE[pc as usize];
+                    if pt != ROOK {
+                        minor_piece_key ^= k;
+                    }
+                }
+            }
+        }
+
+        let stm = self.side_to_move;
+        let checkers = self.checkers_to(stm.flip(), self.king_square(stm), self.pieces());
+        let placement = pack_pieces(&self.board);
+
+        let st = &mut self.state_infos[self.state_idx];
+        st.key = key;
+        st.pawn_key = pawn_key;
+        st.minor_piece_key = minor_piece_key;
+        st.non_pawn_key = non_pawn_key;
+        st.major_material = major_material;
+        st.checkers_bb = checkers;
+        st.captured_piece = NO_PIECE;
+        st.mv = Move::NONE;
+        st.piece_placement = placement;
+        st.key = key;
+
+        self.compute_extra_bitboards();
+    }
+
+    /// Computes check_squares, blockers_for_king and pinners for the current side to move.
+    pub fn compute_extra_bitboards(&mut self) {
+        let stm = self.side_to_move;
+        let opp_king = self.king_square(stm.flip());
+        let occupied = self.pieces();
+
+        let mut check_squares = [0u128; 8];
+        check_squares[PAWN as usize] = pawn_attacks_to(stm, opp_king);
+        check_squares[KNIGHT as usize] = knight_to_attacks(opp_king, occupied);
+        check_squares[CANNON as usize] = cannon_attacks(opp_king, occupied);
+        check_squares[ROOK as usize] = rook_attacks(opp_king, occupied);
+
+        let hollow_cannons = check_squares[ROOK as usize] & self.pieces_color_type(stm, CANNON);
+        if hollow_cannons != 0 {
+            let mut hc = hollow_cannons;
+            let mut discover = 0u128;
+            while hc != 0 {
+                let s = pop_lsb(&mut hc);
+                discover |= between_bb(s, opp_king);
+            }
+            for pt in [ROOK, ADVISOR, CANNON, PAWN, KNIGHT, BISHOP] {
+                check_squares[pt as usize] |= discover;
+            }
+        }
+
+        let mut blockers = [0u128; 2];
+        let mut pinners = [0u128; 2];
+        for c in [Color::White, Color::Black] {
+            let ksq = self.king_square(c);
+            // Snipers are potential attackers assuming an empty board.
+            let snipers = ((rook_attacks(ksq, 0)
+                & (self.pieces_type(ROOK) | self.pieces_type(CANNON) | self.pieces_type(KING)))
+                | (knight_attacks(ksq, 0) & self.pieces_type(KNIGHT)))
+                & self.pieces_color(c.flip());
+            let occupancy = occupied ^ (snipers & !self.pieces_type(CANNON));
+            let mut sn = snipers;
+            while sn != 0 {
+                let sniper_sq = pop_lsb(&mut sn);
+                let is_cannon = type_of(self.board[sniper_sq]) == CANNON;
+                let b = between_bb(ksq, sniper_sq)
+                    & if is_cannon {
+                        occupied ^ square_bb(sniper_sq)
+                    } else {
+                        occupancy
+                    };
+                if b != 0
+                    && ((!is_cannon && !more_than_one_bb(b))
+                        || (is_cannon && popcount(b) == 2))
+                {
+                    blockers[c.index()] |= b;
+                    if b & self.pieces_color(c) != 0 {
+                        pinners[c.flip().index()] |= square_bb(sniper_sq);
+                    }
+                }
+            }
+        }
+
+        let st = &mut self.state_infos[self.state_idx];
+        st.check_squares = check_squares;
+        st.blockers_for_king = blockers;
+        st.pinners = pinners;
+    }
+
+    /// All squares attacked by the opponent (used for king move legality).
+    #[inline]
+    pub fn threats_bb(&self) -> Bitboard {
+        let stm = self.side_to_move;
+        let occ = self.pieces() ^ self.pieces_color_type(stm, KING);
+        let them = stm.flip();
+        let mut all = 0u128;
+        for pt in [ROOK, ADVISOR, CANNON, PAWN, KNIGHT, BISHOP, KING] {
+            all |= self.xattacks_by(pt, them, occ);
+        }
+        all
+    }
+
+    #[inline]
+    pub fn threats_by(&self, pt: u8) -> Bitboard {
+        let stm = self.side_to_move;
+        let occ = self.pieces() ^ self.pieces_color_type(stm, KING);
+        self.xattacks_by(pt, stm.flip(), occ)
+    }
+
+    pub fn xattacks_by(&self, pt: u8, c: Color, occupied: Bitboard) -> Bitboard {
+        let attackers = self.pieces_color_type(c, pt);
+        let mut threats = 0u128;
+        let mut b = attackers;
+        while b != 0 {
+            let s = pop_lsb(&mut b);
+            threats |= match pt {
+                PAWN => pawn_attacks(c, s),
+                ROOK => rook_attacks(s, occupied),
+                CANNON => cannon_attacks(s, occupied),
+                KNIGHT => knight_attacks(s, occupied),
+                BISHOP => bishop_attacks(s, occupied),
+                ADVISOR => advisor_attacks(s),
+                KING => king_attacks(s) | (rook_attacks(s, occupied) & file_bb_sq(s)),
+                _ => 0,
+            };
+        }
+        threats
+    }
+
+    // ---------- attack queries ----------
+
+    #[inline]
+    pub fn attackers_to(&self, s: usize, occupied: Bitboard) -> Bitboard {
+        (pawn_attacks_to(Color::White, s) & self.pieces_color_type(Color::White, PAWN))
+            | (pawn_attacks_to(Color::Black, s) & self.pieces_color_type(Color::Black, PAWN))
+            | (knight_to_attacks(s, occupied) & self.pieces_type(KNIGHT))
+            | (rook_attacks(s, occupied) & self.pieces_type(ROOK))
+            | (cannon_attacks(s, occupied) & self.pieces_type(CANNON))
+            | (bishop_attacks(s, occupied) & self.pieces_type(BISHOP))
+            | (advisor_attacks(s) & self.pieces_type(ADVISOR))
+            | (king_attacks(s) & self.pieces_type(KING))
+    }
+
+    #[inline]
+    pub fn checkers_to(&self, c: Color, s: usize, occupied: Bitboard) -> Bitboard {
+        ((pawn_attacks_to(c, s) & self.pieces_type(PAWN))
+            | (knight_to_attacks(s, occupied) & self.pieces_type(KNIGHT))
+            | (rook_attacks(s, occupied) & (self.pieces_type(KING) | self.pieces_type(ROOK)))
+            | (cannon_attacks(s, occupied) & self.pieces_type(CANNON)))
+            & self.pieces_color(c)
+    }
+}
+
+impl Position {
+    // ---------- move properties ----------
+
+    pub fn attacks_from_pattern(&self, pt: u8, from: usize, occupied: Bitboard) -> Bitboard {
+        match pt {
+            ROOK => rook_attacks(from, occupied),
+            CANNON => cannon_attacks(from, occupied),
+            KNIGHT => knight_attacks(from, occupied),
+            BISHOP => bishop_attacks(from, occupied),
+            ADVISOR => advisor_attacks(from),
+            KING => king_attacks(from),
+            PAWN => pawn_attacks(self.side_to_move, from),
+            _ => 0,
+        }
+    }
+
+    pub fn legal(&self, m: Move) -> bool {
+        if !m.is_ok() {
+            return false;
+        }
+        let from = m.from_sq();
+        let to = m.to_sq();
+        if from >= SQUARE_NB || to >= SQUARE_NB || from == to {
+            return false;
+        }
+        let us = self.side_to_move;
+        let them = us.flip();
+        let pc = self.board[from];
+        if pc == NO_PIECE || color_of(pc) != us {
+            return false;
+        }
+        if self.pieces_color(us) & square_bb(to) != 0 {
+            return false;
+        }
+        let pt = type_of(pc);
+        let occupied_now = self.pieces();
+        match pt {
+            PAWN => {
+                if pawn_attacks(us, from) & square_bb(to) == 0 {
+                    return false;
+                }
+            }
+            CANNON => {
+                let captures = self.board[to] != NO_PIECE;
+                let attacks = if captures {
+                    cannon_attacks(from, occupied_now)
+                } else {
+                    rook_attacks(from, occupied_now)
+                };
+                if attacks & square_bb(to) == 0 {
+                    return false;
+                }
+            }
+            _ => {
+                if self.attacks_from_pattern(pt, from, occupied_now) & square_bb(to) == 0 {
+                    return false;
+                }
+            }
+        }
+
+        let occupied = (occupied_now ^ square_bb(from)) | square_bb(to);
+
+        if pt == KING {
+            return self.threats_bb() & square_bb(to) == 0;
+        }
+
+        let ksq = self.king_square(us);
+        if self.checkers() == 0 && (self.blockers_for_king(us) & square_bb(from)) == 0 {
+            if self.capture(m) || (rook_attacks(ksq, occupied_now) & square_bb(to)) == 0 {
+                return true;
+            }
+            return (cannon_attacks(ksq, occupied) & self.pieces_color_type(them, CANNON)) == 0;
+        }
+        (self.checkers_to(them, ksq, occupied) & !square_bb(to)) == 0
+    }
+
+    pub fn gives_check(&self, m: Move) -> bool {
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let stm = self.side_to_move;
+        let them = stm.flip();
+        let pt = type_of(self.board[from]);
+        let ksq = self.king_square(them);
+        let test = |b: Bitboard, s: usize| ((b >> s) & 1) != 0;
+
+        let is_blocker = test(self.blockers_for_king(them), from);
+        let faces_king = test(self.check_squares(ROOK), from);
+
+        if !(is_blocker || (faces_king && pt == CANNON)) {
+            return test(self.check_squares(pt), to);
+        }
+
+        if pt == CANNON && faces_king && aligned(from, to, ksq) {
+            if self.capture(m) && (ray_pass_bb(ksq, from) & square_bb(to)) != 0 {
+                return true;
+            }
+        } else if test(self.check_squares(pt), to) {
+            return true;
+        }
+
+        is_blocker && (!aligned(from, to, ksq) || self.capture(m))
+    }
+
+    // ---------- make / unmake ----------
+
+    pub fn do_move(&mut self, m: Move) {
+        let gives_check = self.gives_check(m);
+        self.do_move_with_check(m, gives_check);
+    }
+
+    pub fn do_move_with_check(&mut self, m: Move, gives_check: bool) {
+        debug_assert!(m.is_ok());
+        let us = self.side_to_move;
+        let them = us.flip();
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let pc = self.board[from];
+        let captured = self.board[to];
+        let prev_key = self.st().key;
+        self.filter[(prev_key & (FILTER_SIZE as u64 - 1)) as usize] += 1;
+
+        let prev_idx = self.state_idx;
+        let prev = self.state_infos[prev_idx];
+        let next_idx = (prev_idx + 1) & (MAX_HIST - 1);
+        self.state_idx = next_idx;
+
+        let mut ns = StateInfo {
+            pawn_key: prev.pawn_key,
+            minor_piece_key: prev.minor_piece_key,
+            non_pawn_key: prev.non_pawn_key,
+            major_material: prev.major_material,
+            check10: prev.check10,
+            rule60: prev.rule60,
+            rep_window: prev.rep_window,
+            ..StateInfo::default()
+        };
+        ns.mv = m;
+
+        self.game_ply += 1;
+        if !gives_check || {
+            ns.check10[us.index()] += 1;
+            ns.check10[us.index()] <= 10
+        } {
+            if ns.check10[them.index()] > 10 && prev.checkers_bb != 0 {
+                ns.check10[them.index()] += 1;
+            } else {
+                ns.rule60 += 1;
+            }
+        }
+        ns.rep_window = (ns.rep_window + 1).min(MAX_HIST as i32 - MAX_PLY - 10 - 1);
+
+        let mut k = prev.key ^ zobrist::side();
+
+        if captured != NO_PIECE {
+            let capsq = to;
+            let cpt = type_of(captured);
+            if cpt == PAWN {
+                ns.pawn_key ^= zobrist::psq(captured, capsq);
+            } else {
+                ns.non_pawn_key[them.index()] ^= zobrist::psq(captured, capsq);
+                if (cpt & 1) != 0 {
+                    ns.major_material[them.index()] -= PIECE_VALUE[captured as usize];
+                    if cpt != ROOK {
+                        ns.minor_piece_key ^= zobrist::psq(captured, capsq);
+                    }
+                }
+            }
+            k ^= zobrist::psq(captured, capsq);
+            ns.check10 = [0, 0];
+            ns.rule60 = 0;
+            ns.rep_window = 0;
+        }
+        k ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
+        ns.key = k;
+
+        let pt = type_of(pc);
+        if pt == PAWN {
+            ns.pawn_key ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
+        } else {
+            ns.non_pawn_key[us.index()] ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
+            if pt == KNIGHT || pt == CANNON {
+                ns.minor_piece_key ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
+            }
+        }
+
+        // board update
+        if captured != NO_PIECE {
+            self.remove_piece(to);
+            self.move_piece(from, to);
+        } else {
+            self.move_piece(from, to);
+        }
+
+        ns.captured_piece = captured;
+        self.side_to_move = them;
+
+        ns.checkers_bb = if gives_check {
+            self.checkers_to(us, self.king_square(them), self.pieces())
+        } else {
+            0
+        };
+        ns.piece_placement = pack_pieces(&self.board);
+        self.state_infos[next_idx] = ns;
+
+        self.compute_extra_bitboards();
+    }
+
+    pub fn undo_move(&mut self, m: Move) {
+        self.side_to_move = self.side_to_move.flip();
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let captured = self.st().captured_piece;
+
+        self.move_piece(to, from);
+        if captured != NO_PIECE {
+            self.put_piece(captured, to);
+        }
+        self.state_idx = (self.state_idx + MAX_HIST - 1) & (MAX_HIST - 1);
+        self.game_ply -= 1;
+        let key = self.st().key;
+        let idx = (key & (FILTER_SIZE as u64 - 1)) as usize;
+        if self.filter[idx] > 0 {
+            self.filter[idx] -= 1;
+        }
+    }
+
+    pub fn do_null_move(&mut self) {
+        let prev_idx = self.state_idx;
+        let prev = self.state_infos[prev_idx];
+        let prev_key = prev.key;
+        self.filter[(prev_key & (FILTER_SIZE as u64 - 1)) as usize] += 1;
+
+        let next_idx = (prev_idx + 1) & (MAX_HIST - 1);
+        self.state_idx = next_idx;
+        let mut ns = StateInfo {
+            pawn_key: prev.pawn_key,
+            minor_piece_key: prev.minor_piece_key,
+            non_pawn_key: prev.non_pawn_key,
+            major_material: prev.major_material,
+            check10: prev.check10,
+            rule60: prev.rule60,
+            rep_window: 0,
+            key: prev.key ^ zobrist::side(),
+            checkers_bb: prev.checkers_bb,
+            blockers_for_king: prev.blockers_for_king,
+            pinners: prev.pinners,
+            check_squares: [0; 8],
+            captured_piece: NO_PIECE,
+            mv: prev.mv,
+            piece_placement: prev.piece_placement,
+        };
+        ns.rep_window = 0;
+        self.state_infos[next_idx] = ns;
+        self.side_to_move = self.side_to_move.flip();
+        self.compute_extra_bitboards();
+    }
+
+    pub fn undo_null_move(&mut self) {
+        self.state_idx = (self.state_idx + MAX_HIST - 1) & (MAX_HIST - 1);
+        self.side_to_move = self.side_to_move.flip();
+        let key = self.st().key;
+        let idx = (key & (FILTER_SIZE as u64 - 1)) as usize;
+        if self.filter[idx] > 0 {
+            self.filter[idx] -= 1;
+        }
+    }
+
+    // ---------- static exchange evaluation ----------
+
+    pub fn see_ge(&self, m: Move, threshold: i32) -> bool {
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let moved = self.board[from];
+        if moved == NO_PIECE {
+            return false;
+        }
+        let on_to = self.board[to];
+        let mut gain = [0i32; 64];
+        gain[0] = if on_to != NO_PIECE {
+            PIECE_VALUE[on_to as usize]
+        } else {
+            0
+        };
+        let mut occ = self.pieces() ^ square_bb(from);
+        // The moving piece has left `from` and sits on `to`.
+        let mut side = self.side_to_move.flip();
+        let mut d = 0usize;
+        let mut last_attacker_pt = type_of(moved);
+
+        loop {
+            let mut attackers = self.attackers_to(to, occ);
+            // Flying general: a king on an open file with `to` attacks `to` like a rook.
+            let king_rays = rook_attacks(to, occ) & self.pieces_type(KING) & file_bb_sq(to);
+            if king_rays != 0 {
+                attackers |= king_rays;
+            }
+            let stm_att = attackers & self.pieces_color(side) & occ;
+            if stm_att == 0 {
+                break;
+            }
+            // Least valuable attacker.
+            let mut bb = stm_att;
+            let mut best_sq = 0usize;
+            let mut best_pt = 0u8;
+            let mut best_val = i32::MAX;
+            while bb != 0 {
+                let s = pop_lsb(&mut bb);
+                let pt = type_of(self.board[s]);
+                let v = PIECE_VALUE[self.board[s] as usize];
+                if v < best_val || (v == best_val && pt as u8 > best_pt) {
+                    best_val = v;
+                    best_pt = pt;
+                    best_sq = s;
+                }
+            }
+            d += 1;
+            if d >= 63 {
+                break;
+            }
+            // A king cannot capture onto a square attacked by the opponent.
+            if best_pt == KING {
+                let next_att = self.attackers_to(to, occ ^ square_bb(best_sq))
+                    & self.pieces_color(side.flip())
+                    & (occ ^ square_bb(best_sq));
+                if next_att != 0 {
+                    break;
+                }
+            }
+            gain[d] = best_val - gain[d - 1];
+            if gain[d - 1] < 0 && gain[d] < 0 {
+                // Both options lose; stop early and back-propagate.
+                let mut g = d;
+                while g > 0 {
+                    gain[g - 1] = -(gain[g - 1].max(-gain[g]));
+                    g -= 1;
+                }
+                return gain[0] >= threshold;
+            }
+            occ ^= square_bb(best_sq);
+            side = side.flip();
+            last_attacker_pt = best_pt;
+        }
+        let _ = last_attacker_pt;
+        while d > 0 {
+            gain[d - 1] = -(gain[d - 1].max(-gain[d]));
+            d -= 1;
+        }
+        gain[0] >= threshold
+    }
+
+    // ---------- light moves for chase detection ----------
+
+    fn light_do_move(&mut self, m: Move) -> (u8, i32) {
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let captured = self.board[to];
+        let id = self.id_board[to];
+        self.id_board[to] = self.id_board[from];
+        self.id_board[from] = 0;
+        self.remove_piece(to);
+        self.move_piece(from, to);
+        self.side_to_move = self.side_to_move.flip();
+        (captured, id)
+    }
+
+    fn light_undo_move(&mut self, m: Move, captured: u8, id: i32) {
+        self.side_to_move = self.side_to_move.flip();
+        let from = m.from_sq();
+        let to = m.to_sq();
+        self.id_board[from] = self.id_board[to];
+        self.id_board[to] = id;
+        self.move_piece(to, from);
+        if captured != NO_PIECE {
+            self.put_piece(captured, to);
+        }
+    }
+
+    fn chase_legal(&self, m: Move) -> bool {
+        let us = self.side_to_move;
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let occupied = (self.pieces() ^ square_bb(from)) | square_bb(to);
+        if type_of(self.board[from]) == KING {
+            return self.checkers_to(us.flip(), to, occupied) == 0;
+        }
+        (self.checkers_to(us.flip(), self.king_square(us), occupied) & !square_bb(to)) == 0
+    }
+
+    /// Calculates chase information for color `c` (bit mask over piece ids).
+    pub fn chased(&mut self, c: Color) -> u16 {
+        let mut chase = 0u16;
+        let saved = self.side_to_move;
+        self.side_to_move = c;
+        let stm = c;
+        let them = stm.flip();
+        let opp_pieces = self.pieces_color(them);
+        let opp_pieces_no_king_pawn =
+            opp_pieces ^ self.pieces_color_type(them, KING) ^ self.pieces_color_type(them, PAWN);
+        let opp_pawns = self.pieces_color_type(them, PAWN);
+        let blockers = self.blockers_for_king(stm);
+        let pinners_opp = self.pinners(them);
+
+        let mut attackers = self.pieces_color(stm)
+            ^ self.pieces_color_type(stm, KING)
+            ^ self.pieces_color_type(stm, PAWN);
+        while attackers != 0 {
+            let from = pop_lsb(&mut attackers);
+            let attacker_type = type_of(self.board[from]);
+            let occupied = self.pieces();
+            let mut attacks = match attacker_type {
+                ROOK => rook_attacks(from, occupied),
+                CANNON => cannon_attacks(from, occupied),
+                KNIGHT => knight_attacks(from, occupied),
+                BISHOP => bishop_attacks(from, occupied),
+                ADVISOR => advisor_attacks(from),
+                _ => 0,
+            };
+            if blockers & square_bb(from) != 0 {
+                attacks &= pinners_opp & !self.pieces_type(KING);
+            } else {
+                attacks &= opp_pieces_no_king_pawn | (opp_pawns & HALF_BB[stm.index()]);
+            }
+
+            while attacks != 0 {
+                let to = pop_lsb(&mut attacks);
+                let mv = Move::make(from, to);
+                if self.chase_legal(mv) {
+                    let attacked_pt = type_of(self.board[to]);
+                    if (attacker_type == KNIGHT || attacker_type == CANNON) && attacked_pt == ROOK
+                    {
+                        chase |= 1 << self.id_board[to];
+                    } else if (attacker_type == ADVISOR || attacker_type == BISHOP)
+                        && (attacked_pt & 1) != 0
+                    {
+                        chase |= 1 << self.id_board[to];
+                    } else {
+                        let (captured, id) = self.light_do_move(mv);
+                        let mut recaptures =
+                            self.attackers_to(to, self.pieces()) & self.pieces_color(stm);
+                        let mut true_chase = true;
+                        while recaptures != 0 {
+                            let s = pop_lsb(&mut recaptures);
+                            if self.chase_legal(Move::make(s, to)) {
+                                true_chase = false;
+                                break;
+                            }
+                        }
+                        self.light_undo_move(mv, captured, id);
+
+                        if true_chase {
+                            if attacker_type == type_of(self.board[to]) {
+                                self.side_to_move = self.side_to_move.flip();
+                                let blocked = attacker_type == KNIGHT
+                                    && ((between_bb(from, to) ^ square_bb(to)) & self.pieces()) != 0;
+                                if blocked || !self.chase_legal(Move::make(to, from)) {
+                                    chase |= 1 << self.id_board[to];
+                                }
+                                self.side_to_move = self.side_to_move.flip();
+                            } else {
+                                chase |= 1 << self.id_board[to];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.side_to_move = saved;
+        chase
+    }
+
+    fn detect_chases(&mut self, d: i32, ply: i32) -> Value {
+        let mut white_id = 0i32;
+        let mut black_id = 0i32;
+        for s in 0..SQUARE_NB {
+            if self.board[s] != NO_PIECE {
+                if color_of(self.board[s]) == Color::White {
+                    self.id_board[s] = white_id;
+                    white_id += 1;
+                } else {
+                    self.id_board[s] = black_id;
+                    black_id += 1;
+                }
+            }
+        }
+
+        let us = self.side_to_move;
+        let them = us.flip();
+        let base_idx = self.state_idx;
+        let mut chase = [0xFFFFu16; 2];
+
+        for i in 0..d {
+            let ci = self.side_to_move.index();
+            if self.state_infos[self.state_idx].checkers_bb != 0 {
+                return VALUE_DRAW;
+            } else if chase[self.side_to_move.flip().index()] == 0 {
+                if chase[ci] == 0 {
+                    break;
+                }
+                let m = self.state_infos[self.state_idx].mv;
+                let cap = self.state_infos[self.state_idx].captured_piece;
+                self.light_undo_move(m, cap, 0);
+                self.state_idx =
+                    ((base_idx as i32 - i - 1).rem_euclid(MAX_HIST as i32)) as usize;
+            } else {
+                let after = self.chased(self.side_to_move.flip());
+                let m = self.state_infos[self.state_idx].mv;
+                let cap = self.state_infos[self.state_idx].captured_piece;
+                self.light_undo_move(m, cap, 0);
+                self.state_idx =
+                    ((base_idx as i32 - i - 1).rem_euclid(MAX_HIST as i32)) as usize;
+                let cur = self.side_to_move.index();
+                chase[cur] &= after & !self.chased(self.side_to_move);
+            }
+        }
+
+        let cu = chase[us.index()];
+        let ct = chase[them.index()];
+        if (cu != 0) ^ (ct != 0) {
+            if cu != 0 {
+                mated_in(ply)
+            } else {
+                mate_in(ply)
+            }
+        } else {
+            VALUE_DRAW
+        }
+    }
+}
+
+fn state_prev(infos: &[StateInfo; MAX_HIST], base: usize, d: i32) -> StateInfo {
+    infos[((base as i32 - d).rem_euclid(MAX_HIST as i32)) as usize]
+}
+
+impl Position {
+    /// Rule adjudication: repetition, perpetual check/chase, 60-move rule and
+    /// insufficient material. Returns true if the game result is decided.
+    pub fn rule_judge(&mut self, result: &mut Value, ply: i32) -> bool {
+        let base = self.state_idx;
+        let cur = self.state_infos[base];
+        let cur_key = cur.key;
+        let cur_rep = cur.rep_window;
+        let cur_rule60 = cur.rule60;
+        let cur_checkers = cur.checkers_bb;
+        let cur_place = cur.piece_placement;
+        let key_idx = (cur_key & (FILTER_SIZE as u64 - 1)) as usize;
+
+        if cur_rep >= 4 && self.filter[key_idx] >= 1 {
+            if self.check_repetition(base, ply, result) {
+                return true;
+            }
+        }
+        let _ = (cur_checkers, cur_place, cur_rule60);
+        let _ = (cur_key, cur_rep);
+
+        // 60-move rule
+        if self.state_infos[base].rule60 >= 120 {
+            *result = if crate::movegen::has_legal_move(self) {
+                VALUE_DRAW
+            } else {
+                mated_in(ply)
+            };
+            return true;
+        }
+
+        // Draw by insufficient material
+        if self.count_type(PAWN) == 0 {
+            let major = self.total_major_material();
+            const NO_DRAW: i32 = 1;
+            const DIRECT_DRAW: i32 = 0;
+            const MATE_DRAW: i32 = 2;
+            let mut level = NO_DRAW;
+            if major == 0 {
+                level = DIRECT_DRAW;
+            } else {
+                if major == CANNON_VALUE {
+                    let cannon_side = if self.major_material(Color::White) == CANNON_VALUE {
+                        Color::White
+                    } else {
+                        Color::Black
+                    };
+                    if self.count_color_type(cannon_side, ADVISOR) == 0 {
+                        if self.count_color_type(cannon_side.flip(), ADVISOR) == 0 {
+                            level = DIRECT_DRAW;
+                        } else if self.count_color_type(cannon_side.flip(), ADVISOR) == 1 {
+                            level = if self.count_color_type(cannon_side, BISHOP) == 0 {
+                                DIRECT_DRAW
+                            } else {
+                                MATE_DRAW
+                            };
+                        } else if self.count_color_type(cannon_side, BISHOP) == 0 {
+                            level = MATE_DRAW;
+                        }
+                    }
+                }
+                if self.major_material(Color::White) == CANNON_VALUE
+                    && self.major_material(Color::Black) == CANNON_VALUE
+                    && self.count_type(ADVISOR) == 0
+                {
+                    level = if self.count_type(BISHOP) == 0 {
+                        DIRECT_DRAW
+                    } else {
+                        MATE_DRAW
+                    };
+                }
+            }
+
+            if level != NO_DRAW {
+                if level == MATE_DRAW {
+                    let moves = crate::movegen::generate_legal(self);
+                    if moves.is_empty() {
+                        *result = mated_in(ply);
+                        return true;
+                    }
+                    for mv in moves {
+                        self.do_move(mv);
+                        let mate = !crate::movegen::has_legal_move(self);
+                        self.undo_move(mv);
+                        if mate {
+                            return false;
+                        }
+                    }
+                }
+                *result = VALUE_DRAW;
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn check_repetition(&mut self, base: usize, ply: i32, result: &mut Value) -> bool {
+        let cur = self.state_infos[base];
+        let cur_key = cur.key;
+        let cur_place = cur.piece_placement;
+        let cur_rep = cur.rep_window;
+        let cur_rule60 = cur.rule60;
+        let key_idx = (cur_key & (FILTER_SIZE as u64 - 1)) as usize;
+
+        let mut cnt = 0;
+        let p1 = state_prev(&self.state_infos, base, 1);
+        let p2 = state_prev(&self.state_infos, base, 2);
+        let p3 = state_prev(&self.state_infos, base, 3);
+        let mut check_them = cur.checkers_bb != 0 && p2.checkers_bb != 0;
+        let mut check_us = p1.checkers_bb != 0 && p3.checkers_bb != 0;
+
+        let mut i = 4;
+        while i <= cur_rep && i <= MAX_HIST as i32 {
+            let stp = state_prev(&self.state_infos, base, i);
+            check_them = check_them && stp.checkers_bb != 0;
+
+            if stp.key == cur_key && stp.piece_placement == cur_place {
+                cnt += 1;
+                if cnt == 2 || ply > i {
+                    if !check_them && !check_us {
+                        let saved = self.snapshot_for_chases();
+                        let v = self.detect_chases(i, ply);
+                        self.restore_for_chases(saved);
+                        *result = v;
+                    } else if !check_us {
+                        *result = mate_in(ply);
+                    } else if !check_them {
+                        *result = mated_in(ply);
+                    } else {
+                        *result = VALUE_DRAW;
+                    }
+
+                    if *result == VALUE_DRAW || cnt == 2 {
+                        return true;
+                    }
+
+                    if self.filter[key_idx] <= 1 {
+                        let p1b = state_prev(&self.state_infos, base, 1);
+                        let pi1 = state_prev(&self.state_infos, base, i + 1);
+                        if cur_rule60 < 120
+                            && p1b.key == pi1.key
+                            && p1b.piece_placement == pi1.piece_placement
+                        {
+                            let mut j = 2;
+                            while j < i {
+                                let pj = state_prev(&self.state_infos, base, j);
+                                let jidx = (pj.key & (FILTER_SIZE as u64 - 1)) as usize;
+                                if self.filter[jidx] > 1 {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            if j == i {
+                                return true;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if i + 1 <= cur_rep {
+                let pnext = state_prev(&self.state_infos, base, i + 1);
+                check_us = check_us && pnext.checkers_bb != 0;
+            }
+            i += 2;
+        }
+        false
+    }
+
+    fn snapshot_for_chases(&self) -> Position {
+        Position {
+            board: self.board,
+            by_type_bb: self.by_type_bb,
+            by_color_bb: self.by_color_bb,
+            piece_count: self.piece_count,
+            game_ply: self.game_ply,
+            side_to_move: self.side_to_move,
+            filter: Vec::new(),
+            id_board: self.id_board,
+            state_idx: self.state_idx,
+            state_infos: self.state_infos.clone(),
+        }
+    }
+
+    fn restore_for_chases(&mut self, saved: Position) {
+        self.board = saved.board;
+        self.by_type_bb = saved.by_type_bb;
+        self.by_color_bb = saved.by_color_bb;
+        self.piece_count = saved.piece_count;
+        self.game_ply = saved.game_ply;
+        self.side_to_move = saved.side_to_move;
+        self.id_board = saved.id_board;
+        self.state_idx = saved.state_idx;
+        self.state_infos = saved.state_infos;
+    }
+
+    /// Flips the position with colors and ranks reversed (debugging helper).
+    pub fn flip(&mut self) -> Result<(), String> {
+        let mut new = [NO_PIECE; SQUARE_NB];
+        for r in 0..RANK_NB {
+            for f in 0..FILE_NB {
+                let sq = make_square(f, r);
+                let pc = self.board[sq];
+                if pc != NO_PIECE {
+                    new[make_square(f, RANK_9 - r)] = flip_piece(pc);
+                }
+            }
+        }
+        let mut fen = String::new();
+        for r in (0..=9).rev() {
+            let mut empty = 0;
+            for f in 0..9 {
+                let pc = new[make_square(f, r)];
+                if pc == NO_PIECE {
+                    empty += 1;
+                } else {
+                    if empty > 0 {
+                        fen.push((b'0' + empty) as char);
+                        empty = 0;
+                    }
+                    fen.push(PIECE_TO_CHAR[pc as usize]);
+                }
+            }
+            if empty > 0 {
+                fen.push((b'0' + empty) as char);
+            }
+            if r != 0 {
+                fen.push('/');
+            }
+        }
+        let stm = if self.side_to_move == Color::White { " w " } else { " b " };
+        fen.push_str(stm);
+        fen.push_str("- - ");
+        fen.push_str(&format!(
+            "{} {}",
+            self.st().rule60,
+            1 + (self.game_ply - (self.side_to_move == Color::Black) as i32) / 2
+        ));
+        self.set(&fen)
+    }
+
+    pub fn pos_is_ok(&self) -> bool {
+        if self.piece_on(self.king_square(Color::White)) != W_KING
+            || self.piece_on(self.king_square(Color::Black)) != B_KING
+        {
+            return false;
+        }
+        if self.count_color_type(Color::White, KING) != 1
+            || self.count_color_type(Color::Black, KING) != 1
+        {
+            return false;
+        }
+        if self.pieces_color(Color::White) & self.pieces_color(Color::Black) != 0 {
+            return false;
+        }
+        if self.pieces_color(Color::White) | self.pieces_color(Color::Black) != self.pieces() {
+            return false;
+        }
+        for pt in PAWN..=KING {
+            if self.pieces_type(pt) & !(self.pieces_color_type(Color::White, pt) | self.pieces_color_type(Color::Black, pt)) != 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A simple string representation for debugging.
+    pub fn pretty(&self) -> String {
+        let mut s = String::new();
+        for r in (0..=9).rev() {
+            s.push_str(&format!("{} ", r));
+            for f in 0..9 {
+                s.push(PIECE_TO_CHAR[self.board[make_square(f, r)] as usize]);
+                s.push(' ');
+            }
+            s.push('\n');
+        }
+        s.push_str("  a b c d e f g h i\n");
+        s.push_str(&format!("Fen: {}\n", self.fen()));
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movegen;
+
+    fn startpos() -> Position {
+        let mut p = Position::default();
+        p.set("rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1")
+            .unwrap();
+        p
+    }
+
+    #[test]
+    fn fen_roundtrip_and_move_keys() {
+        let mut pos = startpos();
+        let fen0 = pos.fen();
+        assert_eq!(
+            fen0,
+            "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"
+        );
+        let mut pos2 = Position::default();
+        pos2.set(&fen0).unwrap();
+        assert_eq!(pos2.fen(), fen0);
+        assert_eq!(pos2.key(), pos.key());
+        let key0 = pos.key();
+        let moves = movegen::generate_legal(&pos);
+        for &m in &moves {
+            pos.do_move(m);
+            let after = pos.fen();
+            pos.undo_move(m);
+            assert_eq!(pos.fen(), fen0);
+            assert_eq!(pos.key(), key0);
+            let _ = after;
+        }
+    }
+
+    #[test]
+    fn flying_general_is_illegal() {
+        // A cannon on e5 is the only piece between the kings on e0 and e9.
+        let mut pos = Position::default();
+        pos.set("4k4/9/9/9/4C4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        let e5 = make_square(4, 5);
+        let d5 = make_square(3, 5);
+        let e6 = make_square(4, 6);
+        // Moving the cannon off the e-file exposes the kings: illegal.
+        assert!(!pos.legal(Move::make(e5, d5)));
+        // Moving along the e-file is legal.
+        assert!(pos.legal(Move::make(e5, e6)));
+        // A position where the kings already face each other is rejected.
+        let mut bad = Position::default();
+        assert!(bad.set("4k4/9/9/9/9/9/9/9/9/4K4 w - - 0 1").is_err());
+    }
+
+    #[test]
+    fn repetition_rule_judged() {
+        let mut pos = startpos();
+        let seq = ["h0g2", "h9g7", "g2h0", "g7h9", "h0g2", "h9g7", "g2h0", "g7h9"];
+        for ms in seq {
+            let m = move_from_str(ms).unwrap();
+            assert!(pos.legal(m), "illegal test move {}", ms);
+            pos.do_move(m);
+        }
+        let mut result = VALUE_NONE;
+        let judged = pos.rule_judge(&mut result, 0);
+        assert!(judged, "expected repetition to be adjudicated");
+        assert_eq!(result, VALUE_DRAW);
+    }
+
+    #[test]
+    fn rule60_and_insufficient_material_draw() {
+        // Pawn present: no insufficient-material draw; rule60 119 is not yet a draw.
+        let mut pos = Position::default();
+        pos.set("4k4/9/9/9/9/P8/9/9/9/3K5 w - - 119 61").unwrap();
+        let mut result = VALUE_NONE;
+        assert!(!pos.rule_judge(&mut result, 0));
+        // A quiet king move increments rule60 to 120 -> draw adjudicated.
+        let d0 = make_square(3, 0);
+        let d1 = make_square(3, 1);
+        pos.do_move(Move::make(d0, d1));
+        assert_eq!(pos.rule60_count(), 120);
+        let mut result = VALUE_NONE;
+        assert!(pos.rule_judge(&mut result, 0));
+        assert_eq!(result, VALUE_DRAW);
+        // Insufficient material (bare kings) is an immediate draw.
+        let mut pos = Position::default();
+        pos.set("4k4/9/9/9/9/9/9/9/9/3K5 w - - 0 1").unwrap();
+        let mut result = VALUE_NONE;
+        assert!(pos.rule_judge(&mut result, 0));
+        assert_eq!(result, VALUE_DRAW);
+    }
+
+    #[test]
+    fn knight_leg_discovered_check_is_illegal() {
+        // Black king e9; white knight d7 has its leg on d8, currently occupied by
+        // the black cannon. Moving the cannon away uncovers a knight check.
+        let pos = {
+            let mut p = Position::default();
+            p.set("4k1b2/3ca4/3N1a3/9/3R5/9/9/4B4/4A4/4KA3 b - - 0 4").unwrap();
+            p
+        };
+        assert_eq!(pos.checkers(), 0, "not in check while the leg is blocked");
+        let d8 = make_square(3, 8);
+        let d5 = make_square(3, 5);
+        assert!(!pos.legal(Move::make(d8, d5)));
+        let moves = movegen::generate_legal(&pos);
+        assert!(!moves.contains(&Move::make(d8, d5)));
+    }
+
+    #[test]
+    fn check_detection_and_evasions() {
+        // Black king d9 in check from white rook d0; white king e0 is safe.
+        let pos = {
+            let mut p = Position::default();
+            p.set("3k5/4a4/9/9/9/9/9/9/9/3RK4 b - - 0 1").unwrap();
+            p
+        };
+        assert_ne!(pos.checkers(), 0);
+        let moves = movegen::generate_legal(&pos);
+        assert!(!moves.is_empty());
+        // Every evasion must resolve the check.
+        for &m in &moves {
+            let mut p = pos.clone();
+            p.do_move(m);
+            let ksq = p.king_square(Color::Black);
+            assert_eq!(p.checkers_to(Color::White, ksq, p.pieces()), 0);
+        }
+    }
+}
