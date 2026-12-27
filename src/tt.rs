@@ -1,7 +1,10 @@
-//! Shared transposition table (sharded, thread-safe via mutexes; safe Rust).
+//! Shared lock-free transposition table.
+//!
+//! Entries are packed into two 64-bit words (`meta` and `data`) using atomics
+//! with an acquire/release pair and a checksum to detect torn reads. This is
+//! safe Rust (no `unsafe`): each word is an `AtomicU64`.
 
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::types::*;
 
@@ -10,32 +13,108 @@ pub const BOUND_UPPER: u8 = 1;
 pub const BOUND_LOWER: u8 = 2;
 pub const BOUND_EXACT: u8 = 3;
 
-#[derive(Clone, Copy, Default)]
-pub struct TTEntry {
-    pub key16: u16,
-    pub mv: Move,
-    pub value: i16,
-    pub eval: i16,
-    pub depth: i8,
-    pub bound: u8,
-    pub generation: u8,
-    pub is_pv: bool,
+#[derive(Default)]
+struct WinEntry {
+    meta: AtomicU64,
+    data: AtomicU64,
 }
 
-impl TTEntry {
+impl WinEntry {
     #[inline]
-    fn is_occupied(&self) -> bool {
-        self.bound != BOUND_NONE
+    fn clear(&self) {
+        self.meta.store(0, Ordering::Relaxed);
     }
 }
 
-#[derive(Clone, Copy, Default)]
 struct Cluster {
-    entries: [TTEntry; 2],
+    entries: [WinEntry; 2],
 }
 
-struct Shard {
-    clusters: Vec<Cluster>,
+impl Default for Cluster {
+    fn default() -> Self {
+        Cluster {
+            entries: [WinEntry::default(), WinEntry::default()],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Decoded {
+    key16: u16,
+    mv: Move,
+    value: Value,
+    eval: Value,
+    depth: i32,
+    bound: u8,
+    generation: u8,
+    is_pv: bool,
+}
+
+#[inline]
+fn pack_data(value: i16, eval: i16) -> u64 {
+    (value as u16 as u64) | ((eval as u16 as u64) << 16)
+}
+
+#[inline]
+fn checksum(data: u64) -> u64 {
+    let v = data & 0xffff;
+    let e = (data >> 16) & 0xffff;
+    (v ^ (e << 1) ^ (v >> 7)) & 0x1FFF
+}
+
+#[inline]
+fn read_entry(e: &WinEntry) -> Option<Decoded> {
+    let meta = e.meta.load(Ordering::Acquire);
+    if meta == 0 {
+        return None;
+    }
+    let data = e.data.load(Ordering::Relaxed);
+    if checksum(data) != (meta >> 51) & 0x1FFF {
+        return None;
+    }
+    let key16 = (meta & 0xffff) as u16;
+    let mv = Move::from_raw(((meta >> 16) & 0xffff) as u16);
+    let depth = (((meta >> 32) & 0xff) as i32) - 1;
+    let bound = ((meta >> 40) & 3) as u8;
+    let generation = ((meta >> 42) & 0xff) as u8;
+    let is_pv = ((meta >> 50) & 1) != 0;
+    let value = (data & 0xffff) as u16 as i16 as Value;
+    let eval = ((data >> 16) & 0xffff) as u16 as i16 as Value;
+    Some(Decoded {
+        key16,
+        mv,
+        value,
+        eval,
+        depth,
+        bound,
+        generation,
+        is_pv,
+    })
+}
+
+#[inline]
+fn write_entry(
+    e: &WinEntry,
+    key16: u16,
+    mv: Move,
+    value: Value,
+    eval: Value,
+    depth: i32,
+    bound: u8,
+    generation: u8,
+    is_pv: bool,
+) {
+    let data = pack_data(value as i16, eval as i16);
+    let depth_byte = ((depth + 1).clamp(0, 255)) as u64;
+    let meta = (key16 as u64)
+        | ((mv.raw() as u64) << 16)
+        | (depth_byte << 32)
+        | ((bound as u64) << 40)
+        | ((generation as u64) << 42)
+        | ((is_pv as u64) << 50)
+        | (checksum(data) << 51);
+    e.data.store(data, Ordering::Relaxed);
+    e.meta.store(meta, Ordering::Release);
 }
 
 #[derive(Clone, Copy)]
@@ -49,25 +128,18 @@ pub struct TTProbe {
     pub had_entry: bool,
 }
 
-const SHARDS: usize = 16;
-
 pub struct TranspositionTable {
-    shards: Vec<Mutex<Shard>>,
-    clusters_per_shard: usize,
+    clusters: Vec<Cluster>,
+    cluster_count: usize,
     generation: AtomicU8,
     mb: usize,
-}
-
-#[inline]
-fn cluster_size_bytes() -> usize {
-    std::mem::size_of::<Cluster>()
 }
 
 impl TranspositionTable {
     pub fn new(mb: usize) -> TranspositionTable {
         let mut tt = TranspositionTable {
-            shards: Vec::new(),
-            clusters_per_shard: 0,
+            clusters: Vec::new(),
+            cluster_count: 0,
             generation: AtomicU8::new(0),
             mb: 1,
         };
@@ -82,22 +154,18 @@ impl TranspositionTable {
     pub fn resize(&mut self, mb: usize) {
         let mb = mb.max(1);
         self.mb = mb;
-        let total = (mb * 1024 * 1024 / cluster_size_bytes()).max(SHARDS * 16);
-        self.clusters_per_shard = total / SHARDS;
-        self.shards = (0..SHARDS)
-            .map(|_| {
-                Mutex::new(Shard {
-                    clusters: vec![Cluster::default(); self.clusters_per_shard],
-                })
-            })
-            .collect();
+        let bytes_per_cluster = std::mem::size_of::<Cluster>().max(1);
+        let raw = (mb * 1024 * 1024 / bytes_per_cluster).max(1024);
+        let total = raw.next_power_of_two() / 2;
+        let total = total.max(1024);
+        self.cluster_count = total;
+        self.clusters = (0..total).map(|_| Cluster::default()).collect();
     }
 
     pub fn clear(&self) {
-        for shard in &self.shards {
-            let mut s = shard.lock().unwrap();
-            for c in s.clusters.iter_mut() {
-                *c = Cluster::default();
+        for c in &self.clusters {
+            for e in &c.entries {
+                e.clear();
             }
         }
         self.generation.store(0, Ordering::Relaxed);
@@ -106,44 +174,34 @@ impl TranspositionTable {
     #[inline]
     pub fn new_search(&self) {
         let g = self.generation.load(Ordering::Relaxed).wrapping_add(1);
-        self.generation.store(if g == 0 { 1 } else { g }, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn shard_of(&self, key: Key) -> usize {
-        // Mix the key to spread entries across shards.
-        let h = key ^ (key >> 32);
-        (h as usize) & (SHARDS - 1)
+        self.generation
+            .store(if g == 0 { 1 } else { g }, Ordering::Relaxed);
     }
 
     #[inline]
     fn cluster_of(&self, key: Key) -> usize {
         let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> 32) as usize) % self.clusters_per_shard
+        ((h >> 32) as usize) & (self.cluster_count - 1)
     }
 
-    /// Probes the table for `key`. Returns `None` if the entry does not exist
-    /// (or holds a different key).
+    /// Probes the table for `key`. Returns `None` if no entry with the matching
+    /// key signature exists.
     pub fn probe(&self, key: Key, ply: i32, rule60: i32) -> Option<TTProbe> {
-        let shard = &self.shards[self.shard_of(key)];
-        let s = shard.lock().unwrap();
-        let cluster = &s.clusters[self.cluster_of(key)];
+        let cluster = &self.clusters[self.cluster_of(key)];
         let key16 = (key >> 48) as u16;
-        for e in cluster.entries.iter() {
-            if !e.is_occupied() {
-                continue;
-            }
-            if e.key16 == key16 {
-                let value = value_from_tt(e.value as Value, ply, rule60);
-                return Some(TTProbe {
-                    mv: e.mv,
-                    value,
-                    eval: e.eval as Value,
-                    depth: e.depth as i32,
-                    bound: e.bound,
-                    is_pv: e.is_pv,
-                    had_entry: true,
-                });
+        for e in &cluster.entries {
+            if let Some(d) = read_entry(e) {
+                if d.key16 == key16 {
+                    return Some(TTProbe {
+                        mv: d.mv,
+                        value: value_from_tt(d.value, ply, rule60),
+                        eval: d.eval,
+                        depth: d.depth,
+                        bound: d.bound,
+                        is_pv: d.is_pv,
+                        had_entry: true,
+                    });
+                }
             }
         }
         None
@@ -162,64 +220,68 @@ impl TranspositionTable {
         ply: i32,
         is_pv: bool,
     ) {
-        let shard = &self.shards[self.shard_of(key)];
-        let mut s = shard.lock().unwrap();
-        let cluster = &mut s.clusters[self.cluster_of(key)];
+        let cluster = &self.clusters[self.cluster_of(key)];
         let key16 = (key >> 48) as u16;
         let gen = self.generation.load(Ordering::Relaxed);
 
         let mut best_idx = 0usize;
         let mut best_priority = i32::MIN;
+        let mut existing: Option<Decoded> = None;
         for (i, e) in cluster.entries.iter().enumerate() {
-            if e.is_occupied() && e.key16 == key16 {
-                best_idx = i;
-                break;
-            }
-            let mut prio = if !e.is_occupied() {
-                1 << 20
-            } else {
-                -((e.depth as i32) * 2)
-            };
-            if e.is_occupied() {
-                if e.generation != gen {
+            let d = read_entry(e);
+            if let Some(d) = d {
+                if d.key16 == key16 {
+                    best_idx = i;
+                    existing = Some(d);
+                    break;
+                }
+                let mut prio = -d.depth * 2;
+                if d.generation != gen {
                     prio -= 8;
                 }
-                if e.is_pv {
+                if d.is_pv {
                     prio -= 1;
                 }
-            }
-            if prio > best_priority {
-                best_priority = prio;
+                if d.bound == BOUND_NONE {
+                    prio -= 16;
+                }
+                if prio > best_priority {
+                    best_priority = prio;
+                    best_idx = i;
+                }
+            } else if (1 << 20) > best_priority {
+                best_priority = 1 << 20;
                 best_idx = i;
             }
         }
 
-        let e = &mut cluster.entries[best_idx];
-        let same_key = e.is_occupied() && e.key16 == key16;
-        // Keep the existing move if the new move is none.
-        let stored_move = if mv.is_ok() { mv } else if same_key { e.mv } else { Move::NONE };
-        *e = TTEntry {
+        let old_mv = existing.map_or(Move::NONE, |d| d.mv);
+        let old_pv = existing.map_or(false, |d| d.is_pv);
+        let stored_move = if mv.is_ok() { mv } else { old_mv };
+        let stored_value = value_to_tt(value, ply);
+        write_entry(
+            &cluster.entries[best_idx],
             key16,
-            mv: stored_move,
-            value: value_to_tt(value, ply) as i16,
-            eval: eval.clamp(-32000, 32000) as i16,
-            depth: depth.clamp(-1, 127) as i8,
+            stored_move,
+            stored_value,
+            eval,
+            depth.clamp(-1, 127),
             bound,
-            generation: gen,
-            is_pv: is_pv || (same_key && e.is_pv && bound == BOUND_EXACT),
-        };
+            gen,
+            is_pv || (old_pv && bound == BOUND_EXACT),
+        );
     }
 
     /// Permille of entries in the table that were written in the current generation.
     pub fn hashfull(&self) -> usize {
+        let gen = self.generation.load(Ordering::Relaxed);
         let mut count = 0usize;
         let mut total = 0usize;
-        for shard in &self.shards {
-            let s = shard.lock().unwrap();
-            for c in s.clusters.iter().take(64) {
-                for e in c.entries.iter() {
-                    total += 1;
-                    if e.is_occupied() && e.generation == self.generation.load(Ordering::Relaxed) {
+        for c in self.clusters.iter().take(500) {
+            for e in &c.entries {
+                total += 1;
+                if let Some(d) = read_entry(e) {
+                    if d.generation == gen {
                         count += 1;
                     }
                 }
@@ -289,6 +351,7 @@ mod tests {
         assert_eq!(p.value, 123);
         assert_eq!(p.depth, 5);
         assert_eq!(p.bound, BOUND_EXACT);
+        assert_eq!(p.eval, 120);
         assert!(tt.probe(key ^ 1, 0, 0).is_none());
     }
 
@@ -308,5 +371,15 @@ mod tests {
         let v = mate_in(10);
         let stored = value_to_tt(v, 4);
         assert_eq!(value_from_tt(stored, 4, 0), v);
+    }
+
+    #[test]
+    fn bound_none_entries_are_probeable() {
+        let tt = TranspositionTable::new(1);
+        let key = 0xabcd_0001_2345_6789u64;
+        tt.store(key, Move::NONE, VALUE_NONE, 77, DEPTH_UNSEARCHED, BOUND_NONE, 0, false);
+        let p = tt.probe(key, 0, 0).expect("static eval entries must be stored");
+        assert_eq!(p.eval, 77);
+        assert_eq!(p.bound, BOUND_NONE);
     }
 }

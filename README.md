@@ -39,25 +39,37 @@ go depth 12
 
 权重查找顺序：当前工作目录 → 可执行文件目录；默认文件名 `pikafish.nnue`。可用 `setoption name EvalFile value <路径>` 切换到同架构的其它权重文件（绝对路径，或相对调用时工作目录）。
 
-### UCI 选项
+### UCI 选项（与官方 Pikafish 2026-09-25 选项集一致，另保留 UCI_ShowWDL）
 
 | 选项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | Debug Log File | string | 空 | 将收到的 UCI 命令追加写入日志文件 |
-| NumaPolicy | string | auto | 兼容基线选项（本实现不绑定 NUMA 节点） |
-| Threads | spin | 1（1..1024） | 主线程 + Lazy SMP 辅助线程，共享置换表 |
-| Hash | spin | 16（1..1048576） | 置换表大小（MiB） |
+| NumaPolicy | string | auto | 兼容选项（本实现不绑定 NUMA 节点） |
+| Threads | spin | 1（1..max(1024, 4×CPU)） | 主线程 + Lazy SMP 辅助线程，共享无锁置换表 |
+| Hash | spin | 16（1..33554432） | 置换表大小（MiB） |
 | Clear Hash | button | - | 清空置换表 |
 | Ponder | check | false | 为 `go ponder` 预留加时 |
 | MultiPV | spin | 1（1..128） | 输出前 N 条 PV |
-| Move Overhead | spin | 10（0..5000） | 时间管理预留开销（ms） |
+| Move Overhead | spin | 30（0..5000） | 时间管理预留开销（ms） |
 | nodestime | spin | 0（0..10000） | 以节点近似时间（每毫秒节点数） |
-| UCI_ShowWDL | check | false | 在 `info` 中附加 `wdl` |
-| EvalFile | string | pikafish.nnue | 加载指定权重文件（新增） |
+| Skill Level | spin | 20（0..20） | 降低棋力：限制深度并在接近最优的着法中随机选择 |
+| Mate Threat Depth | spin | 10（0..10） | 兼容选项（预留给将杀威胁相关的搜索调节） |
+| Repetition Rule | combo | AsianRule | AsianRule/ChineseRule/SkyRule/ComputerRule/YitianRule/AllowChase/NoJudgement；AllowChase 仅判长将、NoJudgement 关闭规则裁决 |
+| Draw Rule | combo | None | None/DrawAsBlackWin/DrawAsRedWin/DrawRepAsBlackWin/DrawRepAsRedWin |
+| Sixty Move Rule | check | true | 启用 60 回合（Rule60）和棋判定 |
+| Rule60MaxPly | spin | 120（1..150） | Rule60 判和阈值 |
+| UCI_LimitStrength | check | false | 用 UCI_Elo 映射到 Skill Level |
+| UCI_Elo | spin | 1280（1280..3133） | 限制棋力的目标等级分 |
+| ScoreType | combo | Elo | `score cp` 的换算方式：Elo（胜率模型）/ PawnValueNormalized / Raw |
+| LU_Output | check | true | 兼容选项（搜索更新信息输出控制） |
+| UCI_ShowWDL | check | true | 在 `info` 中附加 `wdl`（基线选项，官方默认始终输出 wdl） |
+| EvalFile | string | pikafish.nnue | 加载指定权重文件 |
+
+说明：`Repetition Rule` 中 AsianRule（默认）、ChineseRule、SkyRule、ComputerRule、YitianRule 共用当前的长将/长捉检测实现；`Mate Threat Depth` 与 `LU_Output` 接受官方取值但本实现的搜索行为为近似兼容（不改变默认强度）。
 
 ### 命令
 
-`uci`、`setoption`、`go`（`searchmoves`、`wtime/btime/winc/binc/movestogo`、`depth`、`nodes`、`movetime`、`mate`、`perft`、`infinite`、`ponder`）、`position`（`startpos`/`fen` + `moves`）、`ucinewgame`、`isready`、`stop`、`ponderhit`、`quit`、`flip`、`bench`（`speedtest` 别名）、`d`、`eval`、`compiler`、`export_net`、`help`/`license`。
+`uci`、`setoption`、`go`（`searchmoves`、`wtime/btime/winc/binc/movestogo`、`depth`、`nodes`、`movetime`、`mate`、`perft`、`infinite`、`ponder`）、`position`（`startpos`/`fen` + `moves`）、`ucinewgame`、`isready`、`stop`、`ponderhit`、`quit`、`flip`、`bench`（`speedtest` 别名）、`d`、`eval`、`compiler`、`export_net`、`help`/`license`。`bestmove` 在 PV 有后续着法时附带 `ponder` 着法。
 
 ## 测试
 
@@ -75,7 +87,7 @@ cargo test --release
 
 ## 发布包
 
-GitHub Releases 由 `.github/workflows/release.yml` 在推送 `v*` 标签后自动构建并发布。资产为单个压缩包（`.zip` 与 `.tar.gz`），解压后目录包含：
+GitHub Releases 由 `.github/workflows/release.yml` 在推送 `v*` 标签后自动构建并发布。Windows/Linux/Android 由各自的 runner 原生构建，macOS 通用二进制由 Linux runner 通过 `cargo-zigbuild`（zig + macOS SDK 容器镜像）交叉编译并合并为 x86_64 + arm64 Mach-O universal 二进制（不依赖受容量限制的 GitHub macOS runner）。资产为单个压缩包（`.zip` 与 `.tar.gz`），解压后目录包含：
 
 ```text
 pikafish-rust-<version>/

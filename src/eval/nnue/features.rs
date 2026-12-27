@@ -98,7 +98,7 @@ pub fn index_map(mirror: bool, rotate: bool, s: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn legacy_mid_encoding_piece(pc: u8, sq: usize) -> u64 {
+pub fn legacy_mid_encoding_piece(pc: u8, sq: usize) -> u64 {
     let pt = type_of(pc);
     let c = color_of(pc);
     let f = file_of(sq);
@@ -172,33 +172,36 @@ fn k6h4_mid_encoding_piece(pc: u8, sq: usize) -> u64 {
 }
 
 pub fn mid_encoding(pos: &Position, c: Color, k6h4: bool) -> u64 {
-    let mut enc = if k6h4 {
-        K6H4_MID_BALANCE
-    } else {
-        LEGACY_MID_BALANCE
-    };
+    if !k6h4 {
+        return pos.mid_encoding[c.index()];
+    }
+    let mut enc = K6H4_MID_BALANCE;
     let mut b = pos.pieces_color(c);
     while b != 0 {
         let s = pop_lsb(&mut b);
         let pc = pos.piece_on(s);
-        enc = enc.wrapping_add(if k6h4 {
-            k6h4_mid_encoding_piece(pc, s)
-        } else {
-            legacy_mid_encoding_piece(pc, s)
-        });
+        enc = enc.wrapping_add(k6h4_mid_encoding_piece(pc, s));
     }
     enc
 }
 
+#[inline]
+pub fn requires_mid_mirror_enc(me: u64, mo: u64) -> bool {
+    ((1u64 << 63) & me & mo) != 0
+        && (me < LEGACY_MID_BALANCE || (me == LEGACY_MID_BALANCE && mo < LEGACY_MID_BALANCE))
+}
+
 pub fn requires_mid_mirror(pos: &Position, c: Color, k6h4: bool) -> bool {
-    let me = mid_encoding(pos, c, k6h4);
-    let mo = mid_encoding(pos, c.flip(), k6h4);
-    let balance = if k6h4 {
-        K6H4_MID_BALANCE
-    } else {
-        LEGACY_MID_BALANCE
-    };
-    ((1u64 << 63) & me & mo) != 0 && (me < balance || (me == balance && mo < balance))
+    if !k6h4 {
+        return requires_mid_mirror_enc(
+            pos.mid_encoding[c.index()],
+            pos.mid_encoding[c.flip().index()],
+        );
+    }
+    let me = mid_encoding(pos, c, true);
+    let mo = mid_encoding(pos, c.flip(), true);
+    ((1u64 << 63) & me & mo) != 0
+        && (me < K6H4_MID_BALANCE || (me == K6H4_MID_BALANCE && mo < K6H4_MID_BALANCE))
 }
 
 // ---------------------------------------------------------------------------

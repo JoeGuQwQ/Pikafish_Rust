@@ -11,8 +11,9 @@ use crate::eval::scale_evaluation;
 use crate::movegen::{self, perft};
 use crate::position::Position;
 use crate::search::{
-    spawn_search, to_cp, Limits, SearchOptions, SearchResult, SearchTask,
+    spawn_search, to_cp, Limits, ScoreType, SearchOptions, SearchResult, SearchTask,
 };
+use crate::position::{DrawRule, RepetitionRule};
 use crate::tt::TranspositionTable;
 use crate::types::*;
 
@@ -28,6 +29,16 @@ pub struct UciOptions {
     pub multi_pv: usize,
     pub move_overhead: i64,
     pub nodestime: i64,
+    pub skill_level: i64,
+    pub mate_threat_depth: i64,
+    pub repetition_rule: String,
+    pub draw_rule: String,
+    pub sixty_move_rule: bool,
+    pub rule60_max_ply: i64,
+    pub uci_limit_strength: bool,
+    pub uci_elo: i64,
+    pub score_type: String,
+    pub lu_output: bool,
     pub uci_show_wdl: bool,
     pub eval_file: String,
 }
@@ -41,9 +52,19 @@ impl Default for UciOptions {
             hash_mb: 16,
             ponder: false,
             multi_pv: 1,
-            move_overhead: 10,
+            move_overhead: 30,
             nodestime: 0,
-            uci_show_wdl: false,
+            skill_level: 20,
+            mate_threat_depth: 10,
+            repetition_rule: "AsianRule".to_string(),
+            draw_rule: "None".to_string(),
+            sixty_move_rule: true,
+            rule60_max_ply: 120,
+            uci_limit_strength: false,
+            uci_elo: 1280,
+            score_type: "Elo".to_string(),
+            lu_output: true,
+            uci_show_wdl: true,
             eval_file: DEFAULT_NETWORK_NAME.to_string(),
         }
     }
@@ -173,7 +194,51 @@ impl UciEngine {
         );
     }
 
-    fn search_options(&self) -> SearchOptions {
+    fn effective_skill(&self) -> i32 {
+        if self.opts.uci_limit_strength {
+            let span = 3133 - 1280;
+            let s = (self.opts.uci_elo - 1280) * 20 / span;
+            s.clamp(0, 20) as i32
+        } else {
+            self.opts.skill_level.clamp(0, 20) as i32
+        }
+    }
+
+    fn repetition_rule(&self) -> RepetitionRule {
+        match self.opts.repetition_rule.as_str() {
+            "ChineseRule" => RepetitionRule::ChineseRule,
+            "SkyRule" => RepetitionRule::SkyRule,
+            "ComputerRule" => RepetitionRule::ComputerRule,
+            "YitianRule" => RepetitionRule::YitianRule,
+            "AllowChase" => RepetitionRule::AllowChase,
+            "NoJudgement" => RepetitionRule::NoJudgement,
+            _ => RepetitionRule::AsianRule,
+        }
+    }
+
+    fn draw_rule(&self) -> DrawRule {
+        match self.opts.draw_rule.as_str() {
+            "DrawAsBlackWin" => DrawRule::DrawAsBlackWin,
+            "DrawAsRedWin" => DrawRule::DrawAsRedWin,
+            "DrawRepAsBlackWin" => DrawRule::DrawRepAsBlackWin,
+            "DrawRepAsRedWin" => DrawRule::DrawRepAsRedWin,
+            _ => DrawRule::None,
+        }
+    }
+
+    fn score_type(&self) -> ScoreType {
+        ScoreType::from_str(&self.opts.score_type).unwrap_or(ScoreType::Elo)
+    }
+
+    fn sync_rule_settings(&mut self) {
+        self.pos.rule_settings.repetition = self.repetition_rule();
+        self.pos.rule_settings.draw_rule = self.draw_rule();
+        self.pos.rule_settings.sixty_move_rule = self.opts.sixty_move_rule;
+        self.pos.rule_settings.rule60_max_ply = self.opts.rule60_max_ply as i32;
+    }
+
+    fn search_options(&mut self) -> SearchOptions {
+        self.sync_rule_settings();
         SearchOptions {
             multi_pv: self.opts.multi_pv,
             move_overhead: self.opts.move_overhead,
@@ -182,6 +247,9 @@ impl UciEngine {
             show_wdl: self.opts.uci_show_wdl,
             threads: self.opts.threads,
             hash_mb: self.opts.hash_mb,
+            skill: self.effective_skill(),
+            mate_threat_depth: self.opts.mate_threat_depth as i32,
+            score_type: self.score_type(),
         }
     }
 
@@ -323,7 +391,9 @@ impl UciEngine {
             return;
         }
 
+        self.sync_rule_settings();
         let mut new_pos = Position::default();
+        new_pos.rule_settings = self.pos.rule_settings;
         if let Err(e) = new_pos.set(&fen) {
             println!("info string ERROR: {}", e);
             return;
@@ -442,20 +512,37 @@ impl UciEngine {
     // ------------------------------------------------------------------
 
     pub fn print_options(&self) {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let max_threads = (4 * cpus).max(1024);
+        println!();
         println!("option name Debug Log File type string default <empty>");
         println!("option name NumaPolicy type string default auto");
-        println!(
-            "option name Threads type spin default 1 min 1 max 1024"
-        );
-        println!(
-            "option name Hash type spin default 16 min 1 max 1048576"
-        );
+        println!("option name Threads type spin default 1 min 1 max {}", max_threads);
+        println!("option name Hash type spin default 16 min 1 max 33554432");
         println!("option name Clear Hash type button");
         println!("option name Ponder type check default false");
         println!("option name MultiPV type spin default 1 min 1 max 128");
-        println!("option name Move Overhead type spin default 10 min 0 max 5000");
+        println!("option name Move Overhead type spin default 30 min 0 max 5000");
         println!("option name nodestime type spin default 0 min 0 max 10000");
-        println!("option name UCI_ShowWDL type check default false");
+        println!("option name Skill Level type spin default 20 min 0 max 20");
+        println!("option name Mate Threat Depth type spin default 10 min 0 max 10");
+        println!(
+            "option name Repetition Rule type combo default AsianRule var AsianRule var ChineseRule var SkyRule var ComputerRule var YitianRule var AllowChase var NoJudgement"
+        );
+        println!(
+            "option name Draw Rule type combo default None var None var DrawAsBlackWin var DrawAsRedWin var DrawRepAsBlackWin var DrawRepAsRedWin"
+        );
+        println!("option name Sixty Move Rule type check default true");
+        println!("option name Rule60MaxPly type spin default 120 min 1 max 150");
+        println!("option name UCI_LimitStrength type check default false");
+        println!("option name UCI_Elo type spin default 1280 min 1280 max 3133");
+        println!(
+            "option name ScoreType type combo default Elo var Elo var PawnValueNormalized var Raw"
+        );
+        println!("option name LU_Output type check default true");
+        println!("option name UCI_ShowWDL type check default true");
         println!("option name EvalFile type string default pikafish.nnue");
     }
 
@@ -550,11 +637,21 @@ impl UciEngine {
                     );
                 }
             }
-            "threads" => match parse_spin(&value, 1, 1024) {
+            "threads" => {
+                let cpus = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1);
+                let max_threads = (4 * cpus).max(1024) as i64;
+                match parse_spin(&value, 1, max_threads) {
+                    Some(v) => self.opts.threads = v as usize,
+                    None => return,
+                }
+            }
+            "threads_old" => match parse_spin(&value, 1, 1024) {
                 Some(v) => self.opts.threads = v as usize,
                 None => return,
             },
-            "hash" => match parse_spin(&value, 1, 1_048_576) {
+            "hash" => match parse_spin(&value, 1, 33_554_432) {
                 Some(v) => {
                     self.opts.hash_mb = v as usize;
                     self.tt = Arc::new(TranspositionTable::new(self.opts.hash_mb));
@@ -584,10 +681,69 @@ impl UciEngine {
                 Some(v) => self.opts.uci_show_wdl = v,
                 None => return,
             },
+            "skill level" => match parse_spin(&value, 0, 20) {
+                Some(v) => self.opts.skill_level = v,
+                None => return,
+            },
+            "mate threat depth" => match parse_spin(&value, 0, 10) {
+                Some(v) => self.opts.mate_threat_depth = v,
+                None => return,
+            },
+            "repetition rule" => {
+                let valid = [
+                    "AsianRule",
+                    "ChineseRule",
+                    "SkyRule",
+                    "ComputerRule",
+                    "YitianRule",
+                    "AllowChase",
+                    "NoJudgement",
+                ];
+                if valid.contains(&value.as_str()) {
+                    self.opts.repetition_rule = value;
+                }
+            }
+            "draw rule" => {
+                let valid = [
+                    "None",
+                    "DrawAsBlackWin",
+                    "DrawAsRedWin",
+                    "DrawRepAsBlackWin",
+                    "DrawRepAsRedWin",
+                ];
+                if valid.contains(&value.as_str()) {
+                    self.opts.draw_rule = value;
+                }
+            }
+            "sixty move rule" => match parse_check(&value) {
+                Some(v) => self.opts.sixty_move_rule = v,
+                None => return,
+            },
+            "rule60maxply" => match parse_spin(&value, 1, 150) {
+                Some(v) => self.opts.rule60_max_ply = v,
+                None => return,
+            },
+            "uci_limitstrength" => match parse_check(&value) {
+                Some(v) => self.opts.uci_limit_strength = v,
+                None => return,
+            },
+            "uci_elo" => match parse_spin(&value, 1280, 3133) {
+                Some(v) => self.opts.uci_elo = v,
+                None => return,
+            },
+            "scoretype" => match ScoreType::from_str(&value) {
+                Some(_) => self.opts.score_type = value,
+                None => return,
+            },
+            "lu_output" => match parse_check(&value) {
+                Some(v) => self.opts.lu_output = v,
+                None => return,
+            },
             _ => {
                 println!("No such option: {}", name);
             }
         }
+        self.sync_rule_settings();
     }
 
     // ------------------------------------------------------------------

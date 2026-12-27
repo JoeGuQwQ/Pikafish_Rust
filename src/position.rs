@@ -1,7 +1,12 @@
 //! Xiangqi position representation with make/unmake and rule adjudication.
 
+use std::cell::Cell;
+
 use crate::attacks::*;
 use crate::bitboard::*;
+use crate::eval::nnue::features::{
+    legacy_mid_encoding_piece, requires_mid_mirror_enc, LEGACY_MID_BALANCE,
+};
 use crate::types::*;
 use crate::zobrist;
 
@@ -22,9 +27,6 @@ pub struct StateInfo {
     // Recalculated on move
     pub key: Key,
     pub checkers_bb: Bitboard,
-    pub blockers_for_king: [Bitboard; 2],
-    pub pinners: [Bitboard; 2],
-    pub check_squares: [Bitboard; 8],
     pub captured_piece: u8,
     pub mv: Move,
     pub piece_placement: [u8; 45],
@@ -42,14 +44,60 @@ impl Default for StateInfo {
             rep_window: 0,
             key: 0,
             checkers_bb: 0,
-            blockers_for_king: [0; 2],
-            pinners: [0; 2],
-            check_squares: [0; 8],
             captured_piece: NO_PIECE,
             mv: Move::NONE,
             piece_placement: [0; 45],
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RepetitionRule {
+    AsianRule,
+    ChineseRule,
+    SkyRule,
+    ComputerRule,
+    YitianRule,
+    AllowChase,
+    NoJudgement,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DrawRule {
+    None,
+    DrawAsBlackWin,
+    DrawAsRedWin,
+    DrawRepAsBlackWin,
+    DrawRepAsRedWin,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RuleSettings {
+    pub repetition: RepetitionRule,
+    pub draw_rule: DrawRule,
+    pub sixty_move_rule: bool,
+    pub rule60_max_ply: i32,
+}
+
+impl Default for RuleSettings {
+    fn default() -> Self {
+        RuleSettings {
+            repetition: RepetitionRule::AsianRule,
+            draw_rule: DrawRule::None,
+            sixty_move_rule: true,
+            rule60_max_ply: 120,
+        }
+    }
+}
+
+const DRAW_REMAP_VALUE: Value = VALUE_MATE_IN_MAX_PLY - 1;
+
+#[derive(Clone, Copy, Default)]
+pub struct ExtraBitboards {
+    pub blockers_for_king: [Bitboard; 2],
+    pub pinners: [Bitboard; 2],
+    pub check_squares: [Bitboard; 8],
+    pub valid: bool,
 }
 
 #[derive(Clone)]
@@ -58,12 +106,21 @@ pub struct Position {
     pub by_type_bb: [Bitboard; 8],
     pub by_color_bb: [Bitboard; 2],
     pub piece_count: [i32; 16],
+    /// Incrementally maintained packed nibble board (used for repetition checks).
+    pub board_pack: [u8; 45],
+    /// Incrementally maintained mid-mirror encoding per color.
+    pub mid_encoding: [u64; 2],
     pub game_ply: i32,
     pub side_to_move: Color,
     pub filter: Vec<u8>,
     pub id_board: [i32; 90],
     pub state_idx: usize,
     pub state_infos: Box<[StateInfo; MAX_HIST]>,
+    /// Lazily computed opponent threats cache, indexed by state_idx.
+    pub threats_cache: Box<[Cell<[Bitboard; 8]>; MAX_HIST]>,
+    /// Lazily computed check squares / blockers / pinners, indexed by state_idx.
+    pub extra_cache: Box<[Cell<ExtraBitboards>; MAX_HIST]>,
+    pub rule_settings: RuleSettings,
 }
 
 impl Default for Position {
@@ -73,23 +130,26 @@ impl Default for Position {
             by_type_bb: [0; 8],
             by_color_bb: [0; 2],
             piece_count: [0; 16],
+            board_pack: [0u8; 45],
+            mid_encoding: [LEGACY_MID_BALANCE; 2],
             game_ply: 0,
             side_to_move: Color::White,
             filter: vec![0u8; FILTER_SIZE],
             id_board: [0; 90],
             state_idx: 0,
             state_infos: Box::new([StateInfo::default(); MAX_HIST]),
+            threats_cache: Box::new([const { Cell::new([0u128; 8]) }; MAX_HIST]),
+            extra_cache: Box::new([const { Cell::new(ExtraBitboards {
+                blockers_for_king: [0; 2],
+                pinners: [0; 2],
+                check_squares: [0; 8],
+                valid: false,
+            }) }; MAX_HIST]),
+            rule_settings: RuleSettings::default(),
         }
     }
 }
 
-fn pack_pieces(board: &[u8; 90]) -> [u8; 45] {
-    let mut p = [0u8; 45];
-    for k in 0..45 {
-        p[k] = board[k] | (board[k + 45] << 4);
-    }
-    p
-}
 
 /// Valid squares for each piece (identical table in both HalfKAv2_hm and K6H4).
 pub fn valid_bb(pc: u8) -> Bitboard {
@@ -107,11 +167,6 @@ pub fn valid_bb(pc: u8) -> Bitboard {
         B_KING => HALF_BB[1] & PALACE,
         _ => 0,
     }
-}
-
-#[inline(always)]
-fn more_than_one_bb(b: Bitboard) -> bool {
-    b & b.wrapping_sub(1) != 0
 }
 
 impl Position {
@@ -228,38 +283,66 @@ impl Position {
     pub fn captured_piece(&self) -> u8 {
         self.st().captured_piece
     }
+    #[inline]
+    pub fn ensure_extra(&self) {
+        if self.extra_cache[self.state_idx].get().valid {
+            return;
+        }
+        let mut e = ExtraBitboards::default();
+        self.compute_extra_into(&mut e);
+        e.valid = true;
+        self.extra_cache[self.state_idx].set(e);
+    }
     #[inline(always)]
     pub fn blockers_for_king(&self, c: Color) -> Bitboard {
-        self.st().blockers_for_king[c.index()]
+        self.ensure_extra();
+        self.extra_cache[self.state_idx].get().blockers_for_king[c.index()]
     }
     #[inline(always)]
     pub fn pinners(&self, c: Color) -> Bitboard {
-        self.st().pinners[c.index()]
+        self.ensure_extra();
+        self.extra_cache[self.state_idx].get().pinners[c.index()]
     }
     #[inline(always)]
     pub fn check_squares(&self, pt: u8) -> Bitboard {
-        self.st().check_squares[pt as usize]
+        self.ensure_extra();
+        self.extra_cache[self.state_idx].get().check_squares[pt as usize]
     }
 
     // ---------- piece placement ----------
 
+    #[inline]
+    fn set_pack_nibble(&mut self, s: usize, pc: u8) {
+        if s < 45 {
+            self.board_pack[s] = (self.board_pack[s] & 0xF0) | (pc & 0x0F);
+        } else {
+            self.board_pack[s - 45] = (self.board_pack[s - 45] & 0x0F) | ((pc & 0x0F) << 4);
+        }
+    }
+
     pub fn put_piece(&mut self, pc: u8, s: usize) {
         self.board[s] = pc;
+        self.set_pack_nibble(s, pc);
         self.by_type_bb[0] |= square_bb(s);
         self.by_type_bb[type_of(pc) as usize] |= square_bb(s);
         self.by_color_bb[color_of(pc).index()] |= square_bb(s);
         self.piece_count[pc as usize] += 1;
         self.piece_count[make_piece(color_of(pc), 0) as usize] += 1;
+        self.mid_encoding[color_of(pc).index()] =
+            self.mid_encoding[color_of(pc).index()].wrapping_add(legacy_mid_encoding_piece(pc, s));
     }
 
     pub fn remove_piece(&mut self, s: usize) {
         let pc = self.board[s];
+        self.set_pack_nibble(s, 0);
         self.by_type_bb[0] ^= square_bb(s);
         self.by_type_bb[type_of(pc) as usize] ^= square_bb(s);
         self.by_color_bb[color_of(pc).index()] ^= square_bb(s);
         self.board[s] = NO_PIECE;
         self.piece_count[pc as usize] -= 1;
         self.piece_count[make_piece(color_of(pc), 0) as usize] -= 1;
+        self.mid_encoding[color_of(pc).index()] =
+            self.mid_encoding[color_of(pc).index()].wrapping_sub(legacy_mid_encoding_piece(pc, s));
     }
 
     #[inline]
@@ -271,12 +354,20 @@ impl Position {
         self.by_color_bb[color_of(pc).index()] ^= from_to;
         self.board[from] = NO_PIECE;
         self.board[to] = pc;
+        self.set_pack_nibble(from, 0);
+        self.set_pack_nibble(to, pc);
+        let c = color_of(pc).index();
+        self.mid_encoding[c] = self.mid_encoding[c]
+            .wrapping_sub(legacy_mid_encoding_piece(pc, from))
+            .wrapping_add(legacy_mid_encoding_piece(pc, to));
     }
 
     // ---------- FEN ----------
 
     pub fn set(&mut self, fen_str: &str) -> Result<(), String> {
+        let saved_rules = self.rule_settings;
         *self = Position::default();
+        self.rule_settings = saved_rules;
 
         let mut it = fen_str.chars().peekable();
         let mut file = 0usize;
@@ -497,7 +588,7 @@ impl Position {
 
         let stm = self.side_to_move;
         let checkers = self.checkers_to(stm.flip(), self.king_square(stm), self.pieces());
-        let placement = pack_pieces(&self.board);
+        let placement = self.board_pack;
 
         let st = &mut self.state_infos[self.state_idx];
         st.key = key;
@@ -510,12 +601,12 @@ impl Position {
         st.mv = Move::NONE;
         st.piece_placement = placement;
         st.key = key;
-
-        self.compute_extra_bitboards();
+        self.extra_cache[self.state_idx].set(ExtraBitboards::default());
     }
 
-    /// Computes check_squares, blockers_for_king and pinners for the current side to move.
-    pub fn compute_extra_bitboards(&mut self) {
+    /// Computes check_squares, blockers_for_king and pinners for the current
+    /// side to move into `out` (without caching).
+    fn compute_extra_into(&self, out: &mut ExtraBitboards) {
         let stm = self.side_to_move;
         let opp_king = self.king_square(stm.flip());
         let occupied = self.pieces();
@@ -541,18 +632,21 @@ impl Position {
 
         let mut blockers = [0u128; 2];
         let mut pinners = [0u128; 2];
+        let rooks = self.pieces_type(ROOK);
+        let cannons = self.pieces_type(CANNON);
+        let kings = self.pieces_type(KING);
+        let knights = self.pieces_type(KNIGHT);
         for c in [Color::White, Color::Black] {
             let ksq = self.king_square(c);
-            // Snipers are potential attackers assuming an empty board.
-            let snipers = ((rook_attacks(ksq, 0)
-                & (self.pieces_type(ROOK) | self.pieces_type(CANNON) | self.pieces_type(KING)))
-                | (knight_attacks(ksq, 0) & self.pieces_type(KNIGHT)))
+            let snipers = ((rook_attacks(ksq, 0) & (rooks | cannons | kings))
+                | (knight_attacks(ksq, 0) & knights))
                 & self.pieces_color(c.flip());
-            let occupancy = occupied ^ (snipers & !self.pieces_type(CANNON));
+            let occupancy = occupied ^ (snipers & !cannons);
             let mut sn = snipers;
             while sn != 0 {
                 let sniper_sq = pop_lsb(&mut sn);
-                let is_cannon = type_of(self.board[sniper_sq]) == CANNON;
+                let sniper = self.board[sniper_sq];
+                let is_cannon = type_of(sniper) == CANNON;
                 let b = between_bb(ksq, sniper_sq)
                     & if is_cannon {
                         occupied ^ square_bb(sniper_sq)
@@ -560,7 +654,7 @@ impl Position {
                         occupancy
                     };
                 if b != 0
-                    && ((!is_cannon && !more_than_one_bb(b))
+                    && ((!is_cannon && !more_than_one(b))
                         || (is_cannon && popcount(b) == 2))
                 {
                     blockers[c.index()] |= b;
@@ -570,41 +664,69 @@ impl Position {
                 }
             }
         }
+        out.check_squares = check_squares;
+        out.blockers_for_king = blockers;
+        out.pinners = pinners;
+        out.valid = true;
+    }
 
-        let st = &mut self.state_infos[self.state_idx];
-        st.check_squares = check_squares;
-        st.blockers_for_king = blockers;
-        st.pinners = pinners;
+    /// Recomputes the extra bitboards for the current state immediately.
+    pub fn compute_extra_bitboards(&self) {
+        let mut e = ExtraBitboards::default();
+        self.compute_extra_into(&mut e);
+        self.extra_cache[self.state_idx].set(e);
+    }
+
+    fn compute_threats_all(&self) -> [Bitboard; 8] {
+        let stm = self.side_to_move;
+        let occ = self.pieces() ^ self.pieces_color_type(stm, KING);
+        let them = stm.flip();
+        let mut threats = [0u128; 8];
+        let mut all = 0u128;
+        for pt in [ROOK, ADVISOR, CANNON, PAWN, KNIGHT, BISHOP, KING] {
+            let t = self.xattacks_by(pt, them, occ);
+            threats[pt as usize] = t;
+            all |= t;
+        }
+        threats[0] = all;
+        self.threats_cache[self.state_idx].set(threats);
+        threats
     }
 
     /// All squares attacked by the opponent (used for king move legality).
     #[inline]
     pub fn threats_bb(&self) -> Bitboard {
-        let stm = self.side_to_move;
-        let occ = self.pieces() ^ self.pieces_color_type(stm, KING);
-        let them = stm.flip();
-        let mut all = 0u128;
-        for pt in [ROOK, ADVISOR, CANNON, PAWN, KNIGHT, BISHOP, KING] {
-            all |= self.xattacks_by(pt, them, occ);
+        let cached = self.threats_cache[self.state_idx].get();
+        if cached[0] == 0 {
+            return self.compute_threats_all()[0];
         }
-        all
+        cached[0]
     }
 
     #[inline]
     pub fn threats_by(&self, pt: u8) -> Bitboard {
-        let stm = self.side_to_move;
-        let occ = self.pieces() ^ self.pieces_color_type(stm, KING);
-        self.xattacks_by(pt, stm.flip(), occ)
+        let cached = self.threats_cache[self.state_idx].get();
+        if cached[0] == 0 {
+            return self.compute_threats_all()[pt as usize];
+        }
+        cached[pt as usize]
     }
 
     pub fn xattacks_by(&self, pt: u8, c: Color, occupied: Bitboard) -> Bitboard {
         let attackers = self.pieces_color_type(c, pt);
+        if pt == PAWN {
+            let crossed = attackers & HALF_BB[c.flip().index()];
+            return if c == Color::White {
+                shift(attackers, 9) | shift(crossed, -1) | shift(crossed, 1)
+            } else {
+                shift(attackers, -9) | shift(crossed, -1) | shift(crossed, 1)
+            };
+        }
         let mut threats = 0u128;
         let mut b = attackers;
         while b != 0 {
             let s = pop_lsb(&mut b);
             threats |= match pt {
-                PAWN => pawn_attacks(c, s),
                 ROOK => rook_attacks(s, occupied),
                 CANNON => cannon_attacks(s, occupied),
                 KNIGHT => knight_attacks(s, occupied),
@@ -642,6 +764,204 @@ impl Position {
 }
 
 impl Position {
+    // ---------- dirty threat tracking (NNUE incremental updates) ----------
+
+    #[inline]
+    fn add_dirty_threat(
+        dts: &mut DirtyThreats,
+        put_piece: bool,
+        pc: u8,
+        threatened_pc: u8,
+        s: usize,
+        threatened_sq: usize,
+    ) {
+        dts.push(pc, threatened_pc, s, threatened_sq, put_piece);
+    }
+
+    /// Records threat feature changes caused by adding/removing `pc` at `s`.
+    /// Mirrors the reference `Position::update_piece_threats<ComputeRay>`.
+    fn update_piece_threats<const COMPUTE_RAY: bool>(
+        &self,
+        pc: u8,
+        put_piece: bool,
+        s: usize,
+        dts: &mut DirtyThreats,
+    ) {
+        let occupied = self.pieces();
+        let r_attacks = rook_attacks(s, occupied);
+        let c_attacks = cannon_attacks(s, occupied);
+        let pt = type_of(pc);
+
+        // Outgoing threats.
+        let mut threatened: Bitboard = match pt {
+            PAWN => pawn_attacks(color_of(pc), s),
+            ROOK => r_attacks,
+            CANNON => c_attacks,
+            KNIGHT => knight_attacks(s, occupied),
+            BISHOP => bishop_attacks(s, occupied),
+            ADVISOR => advisor_attacks(s),
+            KING => king_attacks(s),
+            _ => 0,
+        } & occupied;
+
+        while threatened != 0 {
+            let threatened_sq = pop_lsb(&mut threatened);
+            if threatened_sq == s {
+                continue;
+            }
+            let threatened_pc = self.board[threatened_sq];
+            if threatened_pc != NO_PIECE {
+                Self::add_dirty_threat(dts, put_piece, pc, threatened_pc, s, threatened_sq);
+            }
+        }
+
+        // Incoming threats.
+        let mut incoming = (pawn_attacks_to(Color::White, s) & self.pieces_color_type(Color::White, PAWN))
+            | (pawn_attacks_to(Color::Black, s) & self.pieces_color_type(Color::Black, PAWN))
+            | (knight_to_attacks(s, occupied) & self.pieces_type(KNIGHT))
+            | (bishop_attacks(s, occupied) & self.pieces_type(BISHOP))
+            | (advisor_attacks(s) & self.pieces_type(ADVISOR))
+            | (king_attacks(s) & self.pieces_type(KING));
+
+        if COMPUTE_RAY {
+            // Rooks threatening pieces on the other side of `s`.
+            let mut sliders = r_attacks & self.pieces_type(ROOK);
+            while sliders != 0 {
+                let slider_sq = pop_lsb(&mut sliders);
+                let slider = self.board[slider_sq];
+                let discovered = ray_pass_bb(slider_sq, s) & r_attacks & occupied;
+                if discovered != 0 {
+                    let threatened_sq = lsb(discovered);
+                    let threatened_pc = self.board[threatened_sq];
+                    Self::add_dirty_threat(
+                        dts,
+                        !put_piece,
+                        slider,
+                        threatened_pc,
+                        slider_sq,
+                        threatened_sq,
+                    );
+                }
+                Self::add_dirty_threat(dts, put_piece, slider, pc, slider_sq, s);
+            }
+            // Cannons threatening pieces on the other side of `s`.
+            sliders = c_attacks & self.pieces_type(CANNON);
+            while sliders != 0 {
+                let slider_sq = pop_lsb(&mut sliders);
+                let slider = self.board[slider_sq];
+                let discovered = ray_pass_bb(slider_sq, s) & r_attacks & occupied;
+                if discovered != 0 {
+                    let threatened_sq = lsb(discovered);
+                    let threatened_pc = self.board[threatened_sq];
+                    Self::add_dirty_threat(
+                        dts,
+                        !put_piece,
+                        slider,
+                        threatened_pc,
+                        slider_sq,
+                        threatened_sq,
+                    );
+                }
+                Self::add_dirty_threat(dts, put_piece, slider, pc, slider_sq, s);
+            }
+            // Rooks as cannon screens around `s`.
+            sliders = r_attacks & self.pieces_type(CANNON);
+            while sliders != 0 {
+                let slider_sq = pop_lsb(&mut sliders);
+                let slider = self.board[slider_sq];
+                let discovered = ray_pass_bb(slider_sq, s) & r_attacks & occupied;
+                if discovered != 0 {
+                    let threatened_sq = lsb(discovered);
+                    let threatened_pc = self.board[threatened_sq];
+                    Self::add_dirty_threat(
+                        dts,
+                        put_piece,
+                        slider,
+                        threatened_pc,
+                        slider_sq,
+                        threatened_sq,
+                    );
+                }
+                let discovered = ray_pass_bb(slider_sq, s) & c_attacks & occupied;
+                if discovered != 0 {
+                    let threatened_sq = lsb(discovered);
+                    let threatened_pc = self.board[threatened_sq];
+                    Self::add_dirty_threat(
+                        dts,
+                        !put_piece,
+                        slider,
+                        threatened_pc,
+                        slider_sq,
+                        threatened_sq,
+                    );
+                }
+            }
+            // Knights / bishops with `s` as blocking square.
+            let mut leapers = (unconstrained_king_attacks(s) & self.pieces_type(KNIGHT))
+                | (unconstrained_advisor_attacks(s) & self.pieces_type(BISHOP));
+            while leapers != 0 {
+                let leaper_sq = pop_lsb(&mut leapers);
+                let leaper = self.board[leaper_sq];
+                let mut discovered = leaper_pass_bb(leaper_sq, s) & occupied;
+                while discovered != 0 {
+                    let threatened_sq = pop_lsb(&mut discovered);
+                    let threatened_pc = self.board[threatened_sq];
+                    Self::add_dirty_threat(
+                        dts,
+                        !put_piece,
+                        leaper,
+                        threatened_pc,
+                        leaper_sq,
+                        threatened_sq,
+                    );
+                }
+            }
+        } else {
+            incoming |= (r_attacks & self.pieces_type(ROOK)) | (c_attacks & self.pieces_type(CANNON));
+        }
+
+        while incoming != 0 {
+            let src_sq = pop_lsb(&mut incoming);
+            if src_sq == s {
+                continue;
+            }
+            let src_pc = self.board[src_sq];
+            if src_pc != NO_PIECE {
+                Self::add_dirty_threat(dts, put_piece, src_pc, pc, src_sq, s);
+            }
+        }
+    }
+
+    fn remove_piece_dirty(&mut self, s: usize, dts: &mut DirtyThreats) {
+        let pc = self.board[s];
+        self.update_piece_threats::<true>(pc, false, s, dts);
+        self.remove_piece(s);
+    }
+
+    fn move_piece_dirty(&mut self, from: usize, to: usize, dts: &mut DirtyThreats) {
+        let pc = self.board[from];
+        self.update_piece_threats::<true>(pc, false, from, dts);
+        self.move_piece(from, to);
+        self.update_piece_threats::<true>(pc, true, to, dts);
+    }
+
+    fn swap_piece_dirty(&mut self, s: usize, pc: u8, dts: &mut DirtyThreats) {
+        let old = self.board[s];
+        self.remove_piece(s);
+        self.update_piece_threats::<false>(old, false, s, dts);
+        self.put_piece(pc, s);
+        self.update_piece_threats::<false>(pc, true, s, dts);
+    }
+
+    /// Computes the PSQ attack bucket for a color (used for refresh detection).
+    #[inline]
+    fn attack_bucket_raw(&self, c: Color) -> usize {
+        let rook = self.count_color_type(c, ROOK) != 0;
+        let knight_or_cannon = self.count_color_type(c, KNIGHT) != 0
+            || self.count_color_type(c, CANNON) != 0;
+        (rook as usize) * 2 + knight_or_cannon as usize
+    }
+
     // ---------- move properties ----------
 
     pub fn attacks_from_pattern(&self, pt: u8, from: usize, occupied: Bitboard) -> Bitboard {
@@ -717,6 +1037,36 @@ impl Position {
         (self.checkers_to(them, ksq, occupied) & !square_bb(to)) == 0
     }
 
+    /// Legality check for moves produced by the engine's pseudo-legal move
+    /// generator (skips pattern validation and friendly-capture checks that the
+    /// generator already guarantees).
+    #[inline]
+    pub fn legal_pseudo(&self, m: Move) -> bool {
+        let us = self.side_to_move;
+        let them = us.flip();
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let pc = self.board[from];
+        if pc == NO_PIECE || color_of(pc) != us {
+            return false;
+        }
+        if type_of(pc) == KING {
+            return (self.threats_bb() & square_bb(to)) == 0;
+        }
+        let ksq = self.king_square(us);
+        if self.checkers() == 0 && (self.blockers_for_king(us) & square_bb(from)) == 0 {
+            if self.board[to] != NO_PIECE
+                || (rook_attacks(ksq, self.pieces()) & square_bb(to)) == 0
+            {
+                return true;
+            }
+            let occupied = (self.pieces() ^ square_bb(from)) | square_bb(to);
+            return (cannon_attacks(ksq, occupied) & self.pieces_color_type(them, CANNON)) == 0;
+        }
+        let occupied = (self.pieces() ^ square_bb(from)) | square_bb(to);
+        (self.checkers_to(them, ksq, occupied) & !square_bb(to)) == 0
+    }
+
     pub fn gives_check(&self, m: Move) -> bool {
         let from = m.from_sq();
         let to = m.to_sq();
@@ -748,10 +1098,11 @@ impl Position {
 
     pub fn do_move(&mut self, m: Move) {
         let gives_check = self.gives_check(m);
-        self.do_move_with_check(m, gives_check);
+        let mut dirties = Dirties::default();
+        self.do_move_with_check(m, gives_check, &mut dirties);
     }
 
-    pub fn do_move_with_check(&mut self, m: Move, gives_check: bool) {
+    pub fn do_move_with_check(&mut self, m: Move, gives_check: bool, dirties: &mut Dirties) {
         debug_assert!(m.is_ok());
         let us = self.side_to_move;
         let them = us.flip();
@@ -759,6 +1110,7 @@ impl Position {
         let to = m.to_sq();
         let pc = self.board[from];
         let captured = self.board[to];
+
         let prev_key = self.st().key;
         self.filter[(prev_key & (FILTER_SIZE as u64 - 1)) as usize] += 1;
 
@@ -826,13 +1178,60 @@ impl Position {
             }
         }
 
-        // board update
+        // Record dirty piece / threat information for NNUE incremental updates.
+        dirties.dirty_threats.clear();
+        let dp = &mut dirties.dirty_piece;
+        dp.pc = pc;
+        dp.from = from;
+        dp.to = to;
+        dp.remove_pc = captured;
+        dp.remove_sq = if captured != NO_PIECE { to } else { SQ_NONE };
+
+        let ksq_us = self.king_square(us);
+        let ksq_them = self.king_square(them);
+        let mid_us_before = self.mid_encoding[us.index()];
+        let mid_them_before = self.mid_encoding[them.index()];
+        let mirror_before_us = crate::eval::nnue::features::king_bucket(
+            ksq_us,
+            ksq_them,
+            requires_mid_mirror_enc(mid_us_before, mid_them_before),
+        )
+        .1;
+        let mirror_before_them = crate::eval::nnue::features::king_bucket(
+            ksq_them,
+            ksq_us,
+            requires_mid_mirror_enc(mid_them_before, mid_us_before),
+        )
+        .1;
+        dp.requires_refresh[them.index()] = false;
+        dp.requires_refresh[us.index()] = pc == make_piece(us, KING);
+
         if captured != NO_PIECE {
-            self.remove_piece(to);
-            self.move_piece(from, to);
+            let bucket_before = self.attack_bucket_raw(them);
+            self.remove_piece_dirty(from, &mut dirties.dirty_threats);
+            self.swap_piece_dirty(to, pc, &mut dirties.dirty_threats);
+            let bucket_after = self.attack_bucket_raw(them);
+            dp.requires_refresh[them.index()] |= bucket_before != bucket_after;
         } else {
-            self.move_piece(from, to);
+            self.move_piece_dirty(from, to, &mut dirties.dirty_threats);
         }
+
+        let mid_us_after = self.mid_encoding[us.index()];
+        let mid_them_after = self.mid_encoding[them.index()];
+        let mirror_after_us = crate::eval::nnue::features::king_bucket(
+            self.king_square(us),
+            self.king_square(them),
+            requires_mid_mirror_enc(mid_us_after, mid_them_after),
+        )
+        .1;
+        let mirror_after_them = crate::eval::nnue::features::king_bucket(
+            self.king_square(them),
+            self.king_square(us),
+            requires_mid_mirror_enc(mid_them_after, mid_us_after),
+        )
+        .1;
+        dp.requires_refresh[us.index()] |= mirror_before_us != mirror_after_us;
+        dp.requires_refresh[them.index()] |= mirror_before_them != mirror_after_them;
 
         ns.captured_piece = captured;
         self.side_to_move = them;
@@ -842,10 +1241,10 @@ impl Position {
         } else {
             0
         };
-        ns.piece_placement = pack_pieces(&self.board);
+        ns.piece_placement = self.board_pack;
         self.state_infos[next_idx] = ns;
-
-        self.compute_extra_bitboards();
+        self.threats_cache[next_idx].set([0u128; 8]);
+        self.extra_cache[next_idx].set(ExtraBitboards::default());
     }
 
     pub fn undo_move(&mut self, m: Move) {
@@ -885,17 +1284,15 @@ impl Position {
             rep_window: 0,
             key: prev.key ^ zobrist::side(),
             checkers_bb: prev.checkers_bb,
-            blockers_for_king: prev.blockers_for_king,
-            pinners: prev.pinners,
-            check_squares: [0; 8],
             captured_piece: NO_PIECE,
             mv: prev.mv,
             piece_placement: prev.piece_placement,
         };
         ns.rep_window = 0;
         self.state_infos[next_idx] = ns;
+        self.threats_cache[next_idx].set([0u128; 8]);
+        self.extra_cache[next_idx].set(ExtraBitboards::default());
         self.side_to_move = self.side_to_move.flip();
-        self.compute_extra_bitboards();
     }
 
     pub fn undo_null_move(&mut self) {
@@ -910,85 +1307,162 @@ impl Position {
 
     // ---------- static exchange evaluation ----------
 
+    /// Static exchange evaluation: returns true if the SEE value of `m` is at
+    /// least `threshold`. Port of the reference scalar implementation.
     pub fn see_ge(&self, m: Move, threshold: i32) -> bool {
         let from = m.from_sq();
         let to = m.to_sq();
-        let moved = self.board[from];
-        if moved == NO_PIECE {
+        if from >= SQUARE_NB || to >= SQUARE_NB || from == to {
             return false;
         }
-        let on_to = self.board[to];
-        let mut gain = [0i32; 64];
-        gain[0] = if on_to != NO_PIECE {
-            PIECE_VALUE[on_to as usize]
+        let from_pc = self.board[from];
+        if from_pc == NO_PIECE {
+            return false;
+        }
+        let to_pc = self.board[to];
+        let mut swap = if to_pc != NO_PIECE {
+            PIECE_VALUE[to_pc as usize]
         } else {
             0
-        };
-        let mut occ = self.pieces() ^ square_bb(from);
-        // The moving piece has left `from` and sits on `to`.
-        let mut side = self.side_to_move.flip();
-        let mut d = 0usize;
-        let mut last_attacker_pt = type_of(moved);
+        } - threshold;
+        if swap < 0 {
+            return false;
+        }
+        swap = PIECE_VALUE[from_pc as usize] - swap;
+        if swap <= 0 {
+            return true;
+        }
+
+        let mut occupied = self.pieces() ^ square_bb(from) ^ square_bb(to);
+        let mut stm = self.side_to_move;
+        let mut attackers = self.attackers_to(to, occupied);
+
+        // Flying general.
+        let king_attacks = attackers & self.pieces_type(KING) != 0;
+        if king_attacks {
+            attackers |= rook_attacks(to, occupied) & self.pieces_type(KING);
+        }
+        let mut non_cannons = attackers & !self.pieces_type(CANNON);
+        let mut cannons = attackers & self.pieces_type(CANNON);
+        let mut res = 1;
+
+        // If the moved piece uncovers a check or is the screen of a checking
+        // cannon, capturing it is only possible with the king.
+        let them = stm.flip();
+        if ((self.blockers_for_king(them) & square_bb(from)) != 0
+            || (self.check_squares(BISHOP) & square_bb(to)) != 0)
+            && (to_pc != NO_PIECE || !aligned(from, to, self.king_square(them)))
+        {
+            attackers &= self.pieces_color(stm) | self.pieces_type(KING);
+        }
 
         loop {
-            let mut attackers = self.attackers_to(to, occ);
-            // Flying general: a king on an open file with `to` attacks `to` like a rook.
-            let king_rays = rook_attacks(to, occ) & self.pieces_type(KING) & file_bb_sq(to);
-            if king_rays != 0 {
-                attackers |= king_rays;
-            }
-            let stm_att = attackers & self.pieces_color(side) & occ;
-            if stm_att == 0 {
+            stm = stm.flip();
+            attackers &= occupied;
+            let mut stm_attackers = attackers & self.pieces_color(stm);
+            if stm_attackers == 0 {
                 break;
             }
-            // Least valuable attacker.
-            let mut bb = stm_att;
-            let mut best_sq = 0usize;
-            let mut best_pt = 0u8;
-            let mut best_val = i32::MAX;
-            while bb != 0 {
-                let s = pop_lsb(&mut bb);
-                let pt = type_of(self.board[s]);
-                let v = PIECE_VALUE[self.board[s] as usize];
-                if v < best_val || (v == best_val && pt as u8 > best_pt) {
-                    best_val = v;
-                    best_pt = pt;
-                    best_sq = s;
-                }
-            }
-            d += 1;
-            if d >= 63 {
-                break;
-            }
-            // A king cannot capture onto a square attacked by the opponent.
-            if best_pt == KING {
-                let next_att = self.attackers_to(to, occ ^ square_bb(best_sq))
-                    & self.pieces_color(side.flip())
-                    & (occ ^ square_bb(best_sq));
-                if next_att != 0 {
+            if (self.pinners(stm.flip()) & occupied) != 0 {
+                stm_attackers &= !self.blockers_for_king(stm);
+                if stm_attackers == 0 {
                     break;
                 }
             }
-            gain[d] = best_val - gain[d - 1];
-            if gain[d - 1] < 0 && gain[d] < 0 {
-                // Both options lose; stop early and back-propagate.
-                let mut g = d;
-                while g > 0 {
-                    gain[g - 1] = -(gain[g - 1].max(-gain[g]));
-                    g -= 1;
+
+            res ^= 1;
+
+            let pawns = stm_attackers & self.pieces_type(PAWN);
+            if pawns != 0 {
+                let next = PAWN_VALUE - swap;
+                if next < res {
+                    break;
                 }
-                return gain[0] >= threshold;
+                swap = next;
+                occupied ^= square_bb(lsb(pawns));
+                non_cannons |= rook_attacks(to, occupied)
+                    & if king_attacks {
+                        self.pieces_type(KING) | self.pieces_type(ROOK)
+                    } else {
+                        self.pieces_type(ROOK)
+                    };
+                cannons = cannon_attacks(to, occupied) & self.pieces_type(CANNON);
+                attackers = non_cannons | cannons;
+                continue;
             }
-            occ ^= square_bb(best_sq);
-            side = side.flip();
-            last_attacker_pt = best_pt;
+            let bishops = stm_attackers & self.pieces_type(BISHOP);
+            if bishops != 0 {
+                let next = BISHOP_VALUE - swap;
+                if next < res {
+                    break;
+                }
+                swap = next;
+                occupied ^= square_bb(lsb(bishops));
+                continue;
+            }
+            let advisors = stm_attackers & self.pieces_type(ADVISOR);
+            if advisors != 0 {
+                let next = ADVISOR_VALUE - swap;
+                if next < res {
+                    break;
+                }
+                swap = next;
+                occupied ^= square_bb(lsb(advisors));
+                non_cannons |= knight_to_attacks(to, occupied) & self.pieces_type(KNIGHT);
+                attackers = non_cannons | cannons;
+                continue;
+            }
+            let cannon_bb = stm_attackers & self.pieces_type(CANNON);
+            if cannon_bb != 0 {
+                let next = CANNON_VALUE - swap;
+                if next < res {
+                    break;
+                }
+                swap = next;
+                occupied ^= square_bb(lsb(cannon_bb));
+                cannons = cannon_attacks(to, occupied) & self.pieces_type(CANNON);
+                attackers = non_cannons | cannons;
+                continue;
+            }
+            let knights = stm_attackers & self.pieces_type(KNIGHT);
+            if knights != 0 {
+                let next = KNIGHT_VALUE - swap;
+                if next < res {
+                    break;
+                }
+                swap = next;
+                occupied ^= square_bb(lsb(knights));
+                continue;
+            }
+            let rooks = stm_attackers & self.pieces_type(ROOK);
+            if rooks != 0 {
+                swap = ROOK_VALUE - swap;
+                occupied ^= square_bb(lsb(rooks));
+                non_cannons |= rook_attacks(to, occupied)
+                    & if king_attacks {
+                        self.pieces_type(KING) | self.pieces_type(ROOK)
+                    } else {
+                        self.pieces_type(ROOK)
+                    };
+                cannons = cannon_attacks(to, occupied) & self.pieces_type(CANNON);
+                attackers = non_cannons | cannons;
+                continue;
+            }
+            // King capture.
+            occupied ^= stm_attackers;
+            non_cannons |=
+                rook_attacks(to, occupied) & (self.pieces_type(KING) | self.pieces_type(ROOK));
+            cannons = cannon_attacks(to, occupied) & self.pieces_type(CANNON);
+            attackers = (non_cannons | cannons) & occupied;
+            let out = if (attackers & !self.pieces_color(stm)) != 0 {
+                res ^ 1
+            } else {
+                res
+            };
+            return out != 0;
         }
-        let _ = last_attacker_pt;
-        while d > 0 {
-            gain[d - 1] = -(gain[d - 1].max(-gain[d]));
-            d -= 1;
-        }
-        gain[0] >= threshold
+
+        res != 0
     }
 
     // ---------- light moves for chase detection ----------
@@ -1175,9 +1649,33 @@ fn state_prev(infos: &[StateInfo; MAX_HIST], base: usize, d: i32) -> StateInfo {
 }
 
 impl Position {
+    #[inline]
+    fn draw_value(&self, is_repetition: bool) -> Value {
+        let stm = self.side_to_move;
+        match self.rule_settings.draw_rule {
+            DrawRule::None => VALUE_DRAW,
+            DrawRule::DrawAsBlackWin => {
+                if stm == Color::Black { DRAW_REMAP_VALUE } else { -DRAW_REMAP_VALUE }
+            }
+            DrawRule::DrawAsRedWin => {
+                if stm == Color::White { DRAW_REMAP_VALUE } else { -DRAW_REMAP_VALUE }
+            }
+            DrawRule::DrawRepAsBlackWin if is_repetition => {
+                if stm == Color::Black { DRAW_REMAP_VALUE } else { -DRAW_REMAP_VALUE }
+            }
+            DrawRule::DrawRepAsRedWin if is_repetition => {
+                if stm == Color::White { DRAW_REMAP_VALUE } else { -DRAW_REMAP_VALUE }
+            }
+            _ => VALUE_DRAW,
+        }
+    }
+
     /// Rule adjudication: repetition, perpetual check/chase, 60-move rule and
     /// insufficient material. Returns true if the game result is decided.
     pub fn rule_judge(&mut self, result: &mut Value, ply: i32) -> bool {
+        if self.rule_settings.repetition == RepetitionRule::NoJudgement {
+            return false;
+        }
         let base = self.state_idx;
         let cur = self.state_infos[base];
         let cur_key = cur.key;
@@ -1196,9 +1694,11 @@ impl Position {
         let _ = (cur_key, cur_rep);
 
         // 60-move rule
-        if self.state_infos[base].rule60 >= 120 {
+        if self.rule_settings.sixty_move_rule
+            && self.state_infos[base].rule60 >= self.rule_settings.rule60_max_ply
+        {
             *result = if crate::movegen::has_legal_move(self) {
-                VALUE_DRAW
+                self.draw_value(false)
             } else {
                 mated_in(ply)
             };
@@ -1263,7 +1763,7 @@ impl Position {
                         }
                     }
                 }
-                *result = VALUE_DRAW;
+                *result = self.draw_value(false);
                 return true;
             }
         }
@@ -1295,16 +1795,20 @@ impl Position {
                 cnt += 1;
                 if cnt == 2 || ply > i {
                     if !check_them && !check_us {
-                        let saved = self.snapshot_for_chases();
-                        let v = self.detect_chases(i, ply);
-                        self.restore_for_chases(saved);
-                        *result = v;
+                        if self.rule_settings.repetition == RepetitionRule::AllowChase {
+                            *result = self.draw_value(true);
+                        } else {
+                            let saved = self.snapshot_for_chases();
+                            let v = self.detect_chases(i, ply);
+                            self.restore_for_chases(saved);
+                            *result = if v == VALUE_DRAW { self.draw_value(true) } else { v };
+                        }
                     } else if !check_us {
                         *result = mate_in(ply);
                     } else if !check_them {
                         *result = mated_in(ply);
                     } else {
-                        *result = VALUE_DRAW;
+                        *result = self.draw_value(true);
                     }
 
                     if *result == VALUE_DRAW || cnt == 2 {
@@ -1351,12 +1855,22 @@ impl Position {
             by_type_bb: self.by_type_bb,
             by_color_bb: self.by_color_bb,
             piece_count: self.piece_count,
+            board_pack: self.board_pack,
+            mid_encoding: self.mid_encoding,
             game_ply: self.game_ply,
             side_to_move: self.side_to_move,
             filter: Vec::new(),
             id_board: self.id_board,
             state_idx: self.state_idx,
             state_infos: self.state_infos.clone(),
+            threats_cache: Box::new([const { Cell::new([0u128; 8]) }; MAX_HIST]),
+            extra_cache: Box::new([const { Cell::new(ExtraBitboards {
+                blockers_for_king: [0; 2],
+                pinners: [0; 2],
+                check_squares: [0; 8],
+                valid: false,
+            }) }; MAX_HIST]),
+            rule_settings: self.rule_settings,
         }
     }
 
@@ -1365,11 +1879,16 @@ impl Position {
         self.by_type_bb = saved.by_type_bb;
         self.by_color_bb = saved.by_color_bb;
         self.piece_count = saved.piece_count;
+        self.board_pack = saved.board_pack;
+        self.mid_encoding = saved.mid_encoding;
         self.game_ply = saved.game_ply;
         self.side_to_move = saved.side_to_move;
         self.id_board = saved.id_board;
         self.state_idx = saved.state_idx;
         self.state_infos = saved.state_infos;
+        self.threats_cache[self.state_idx].set([0u128; 8]);
+        self.extra_cache[self.state_idx].set(ExtraBitboards::default());
+        self.rule_settings = saved.rule_settings;
     }
 
     /// Flips the position with colors and ranks reversed (debugging helper).

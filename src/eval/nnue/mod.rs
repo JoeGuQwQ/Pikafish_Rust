@@ -148,13 +148,59 @@ impl Network {
         }
     }
 
+    pub fn new_acc_cache(&self) -> legacy::AccCache {
+        match &self.kind {
+            NetworkKind::Legacy(net) => legacy::AccCache::new(net),
+        }
+    }
+
+    pub fn derive_full_cached(
+        &self,
+        pos: &Position,
+        cache: &mut legacy::AccCache,
+    ) -> legacy::AccState {
+        match &self.kind {
+            NetworkKind::Legacy(net) => legacy::derive_full_cached(net, pos, cache),
+        }
+    }
+
     pub fn derive_incremental(
         &self,
         parent: &legacy::AccState,
         pos: &Position,
+        dirties: &crate::types::Dirties,
     ) -> legacy::AccState {
         match &self.kind {
-            NetworkKind::Legacy(net) => legacy::derive_incremental(net, parent, pos),
+            NetworkKind::Legacy(net) => legacy::derive_incremental(net, parent, pos, dirties),
+        }
+    }
+
+    pub fn derive_perspective_into(
+        &self,
+        parent: &legacy::AccState,
+        dirties: &crate::types::Dirties,
+        pos: &Position,
+        c: usize,
+        out: &mut legacy::AccState,
+    ) {
+        match &self.kind {
+            NetworkKind::Legacy(net) => {
+                legacy::derive_perspective_into(net, parent, dirties, pos, c, out)
+            }
+        }
+    }
+
+    pub fn refresh_perspective_cached(
+        &self,
+        out: &mut legacy::AccState,
+        pos: &Position,
+        c: usize,
+        cache: &mut legacy::AccCache,
+    ) {
+        match &self.kind {
+            NetworkKind::Legacy(net) => {
+                legacy::refresh_perspective_cached(out, net, pos, c, cache)
+            }
         }
     }
 
@@ -162,10 +208,13 @@ impl Network {
         &self,
         parent: &legacy::AccState,
         pos: &Position,
+        dirties: &crate::types::Dirties,
         child: &mut legacy::AccState,
     ) {
         match &self.kind {
-            NetworkKind::Legacy(net) => legacy::derive_incremental_into(net, parent, pos, child),
+            NetworkKind::Legacy(net) => {
+                legacy::derive_incremental_into(net, parent, pos, dirties, child)
+            }
         }
     }
 

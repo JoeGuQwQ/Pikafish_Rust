@@ -94,14 +94,24 @@ fn handshake_and_options() {
     for opt in [
         "option name Debug Log File type string",
         "option name NumaPolicy type string default auto",
-        "option name Threads type spin default 1 min 1 max 1024",
-        "option name Hash type spin default 16 min 1 max 1048576",
+        "option name Threads type spin default 1 min 1 max ",
+        "option name Hash type spin default 16 min 1 max 33554432",
         "option name Clear Hash type button",
         "option name Ponder type check default false",
         "option name MultiPV type spin default 1 min 1 max 128",
-        "option name Move Overhead type spin default 10 min 0 max 5000",
+        "option name Move Overhead type spin default 30 min 0 max 5000",
         "option name nodestime type spin default 0 min 0 max 10000",
-        "option name UCI_ShowWDL type check default false",
+        "option name Skill Level type spin default 20 min 0 max 20",
+        "option name Mate Threat Depth type spin default 10 min 0 max 10",
+        "option name Repetition Rule type combo default AsianRule var AsianRule var ChineseRule var SkyRule var ComputerRule var YitianRule var AllowChase var NoJudgement",
+        "option name Draw Rule type combo default None var None var DrawAsBlackWin var DrawAsRedWin var DrawRepAsBlackWin var DrawRepAsRedWin",
+        "option name Sixty Move Rule type check default true",
+        "option name Rule60MaxPly type spin default 120 min 1 max 150",
+        "option name UCI_LimitStrength type check default false",
+        "option name UCI_Elo type spin default 1280 min 1280 max 3133",
+        "option name ScoreType type combo default Elo var Elo var PawnValueNormalized var Raw",
+        "option name LU_Output type check default true",
+        "option name UCI_ShowWDL type check default true",
         "option name EvalFile type string default pikafish.nnue",
     ] {
         assert!(joined.contains(opt), "missing option line: {} in\n{}", opt, joined);
@@ -283,6 +293,52 @@ fn missing_network_still_handshakes_and_refuses_search() {
     let joined = lines.join("\n");
     assert!(joined.contains("ERROR"), "expected error info string, got {}", joined);
     assert!(joined.contains("bestmove 0000"), "got {}", joined);
+    e.quit();
+}
+
+#[test]
+fn extra_options_are_accepted_and_effective() {
+    let mut e = Engine::spawn();
+    for cmd in [
+        "setoption name Move Overhead value 30",
+        "setoption name Skill Level value 0",
+        "setoption name Mate Threat Depth value 4",
+        "setoption name Repetition Rule value ChineseRule",
+        "setoption name Repetition Rule value AllowChase",
+        "setoption name Repetition Rule value NoJudgement",
+        "setoption name Draw Rule value DrawAsRedWin",
+        "setoption name Draw Rule value None",
+        "setoption name Sixty Move Rule value true",
+        "setoption name Rule60MaxPly value 100",
+        "setoption name UCI_LimitStrength value true",
+        "setoption name UCI_Elo value 1280",
+        "setoption name UCI_LimitStrength value false",
+        "setoption name ScoreType value Raw",
+        "setoption name ScoreType value PawnValueNormalized",
+        "setoption name ScoreType value Elo",
+        "setoption name LU_Output value false",
+        "setoption name LU_Output value true",
+    ] {
+        e.send(cmd);
+    }
+    e.send("position startpos");
+    e.send("go depth 3");
+    let lines = e.collect_until(|l| l.starts_with("bestmove "), 60_000);
+    assert!(!lines.iter().any(|l| l.contains("No such option")));
+    let best = lines.iter().find(|l| l.starts_with("bestmove ")).unwrap();
+    let bm = best.split_whitespace().nth(1).unwrap();
+    assert_eq!(bm.len(), 4);
+    // Invalid combo values are ignored silently.
+    e.send("setoption name Repetition Rule value NotARule");
+    e.send("isready");
+    e.collect_until(|l| l.trim() == "readyok", 10_000);
+    // Skill level 0 restricts search depth/strength but still returns a legal move.
+    e.send("setoption name Skill Level value 0");
+    e.send("position startpos");
+    e.send("go depth 10");
+    let lines = e.collect_until(|l| l.starts_with("bestmove "), 60_000);
+    let best = lines.iter().find(|l| l.starts_with("bestmove ")).unwrap();
+    assert_eq!(best.split_whitespace().nth(1).unwrap().len(), 4);
     e.quit();
 }
 

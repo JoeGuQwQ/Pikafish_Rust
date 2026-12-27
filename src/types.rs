@@ -310,13 +310,90 @@ pub const DEPTH_QS: i32 = 0;
 pub const DEPTH_UNSEARCHED: i32 = -2;
 pub const DEPTH_NONE: i32 = -3;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DirtyPiece {
     pub pc: u8,
     pub from: usize,
     pub to: usize,
     pub remove_sq: usize,
     pub remove_pc: u8,
+    pub requires_refresh: [bool; 2],
+}
+
+impl Default for DirtyPiece {
+    fn default() -> Self {
+        DirtyPiece {
+            pc: NO_PIECE,
+            from: SQ_NONE,
+            to: SQ_NONE,
+            remove_sq: SQ_NONE,
+            remove_pc: NO_PIECE,
+            requires_refresh: [false; 2],
+        }
+    }
+}
+
+/// Maximum number of dirty threat entries recorded per move (plus slack).
+pub const MAX_DIRTY_THREATS: usize = 96;
+
+#[derive(Clone, Copy)]
+pub struct DirtyThreats {
+    pub data: [u32; MAX_DIRTY_THREATS],
+    pub len: usize,
+}
+
+impl Default for DirtyThreats {
+    fn default() -> Self {
+        DirtyThreats {
+            data: [0u32; MAX_DIRTY_THREATS],
+            len: 0,
+        }
+    }
+}
+
+impl DirtyThreats {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    #[inline]
+    pub fn push(&mut self, pc: u8, threatened_pc: u8, from: usize, to: usize, add: bool) {
+        if self.len < MAX_DIRTY_THREATS {
+            self.data[self.len] = ((add as u32) << 31)
+                | ((pc as u32) << 20)
+                | ((threatened_pc as u32) << 16)
+                | ((to as u32) << 8)
+                | (from as u32);
+            self.len += 1;
+        }
+    }
+}
+
+#[inline]
+pub const fn dirty_pc(d: u32) -> u8 {
+    ((d >> 20) & 0xf) as u8
+}
+#[inline]
+pub const fn dirty_threatened_pc(d: u32) -> u8 {
+    ((d >> 16) & 0xf) as u8
+}
+#[inline]
+pub const fn dirty_threatened_sq(d: u32) -> usize {
+    ((d >> 8) & 0xff) as usize
+}
+#[inline]
+pub const fn dirty_pc_sq(d: u32) -> usize {
+    (d & 0xff) as usize
+}
+#[inline]
+pub const fn dirty_add(d: u32) -> bool {
+    (d >> 31) != 0
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Dirties {
+    pub dirty_piece: DirtyPiece,
+    pub dirty_threats: DirtyThreats,
 }
 
 /// A move needs 16 bits, `Move::NONE` is 0.
