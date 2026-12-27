@@ -31,7 +31,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             artifact: linux-aarch64
             bin: pikafish-rust
-          - os: macos-latest
+          - os: macos-13
             target: universal
             artifact: macos-universal
             bin: pikafish-rust

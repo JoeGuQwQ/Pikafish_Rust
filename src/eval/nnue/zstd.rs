@@ -121,17 +121,23 @@ impl<'a> RevBits<'a> {
         let take = (n as usize).min(avail);
         let start = end + 1 - take;
         let bs = start >> 3;
-        let be = end >> 3;
-        let mut word = 0u64;
-        for i in 0..=(be - bs) {
-            word |= (self.data[bs + i] as u64) << (8 * i);
-        }
+        let bit_off = start & 7;
         let mask = if take >= 32 {
             u32::MAX as u64
         } else {
             (1u64 << take) - 1
         };
-        let v = ((word >> (start & 7)) & mask) as u32;
+        if take <= 56 && bit_off + take <= 64 && bs + 8 <= self.data.len() {
+            let word = u64::from_le_bytes(self.data[bs..bs + 8].try_into().unwrap());
+            let v = ((word >> bit_off) & mask) as u32;
+            return v << (n as usize - take);
+        }
+        let be = end >> 3;
+        let mut word = 0u64;
+        for i in 0..=(be - bs) {
+            word |= (self.data[bs + i] as u64) << (8 * i);
+        }
+        let v = ((word >> bit_off) & mask) as u32;
         v << (n as usize - take)
     }
 
