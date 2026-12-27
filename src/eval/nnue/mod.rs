@@ -158,6 +158,17 @@ impl Network {
         }
     }
 
+    pub fn derive_incremental_into(
+        &self,
+        parent: &legacy::AccState,
+        pos: &Position,
+        child: &mut legacy::AccState,
+    ) {
+        match &self.kind {
+            NetworkKind::Legacy(net) => legacy::derive_incremental_into(net, parent, pos, child),
+        }
+    }
+
     pub fn evaluate_state(&self, state: &legacy::AccState, pos: &Position) -> Value {
         match &self.kind {
             NetworkKind::Legacy(net) => legacy::evaluate_state(net, state, pos),

@@ -626,11 +626,23 @@ pub fn derive_full(net: &LegacyNetwork, pos: &Position) -> AccState {
 /// bucket or mirror flag changed.
 pub fn derive_incremental(net: &LegacyNetwork, parent: &AccState, pos: &Position) -> AccState {
     let mut out = AccState::empty();
+    derive_incremental_into(net, parent, pos, &mut out);
+    out
+}
+
+/// In-place variant of `derive_incremental` that avoids zero-initializing and
+/// copying the destination buffer.
+pub fn derive_incremental_into(
+    net: &LegacyNetwork,
+    parent: &AccState,
+    pos: &Position,
+    out: &mut AccState,
+) {
     for c in 0..2 {
         let perspective = if c == 0 { Color::White } else { Color::Black };
         let (bucket, mirror) = halfka_feature_bucket(pos, perspective);
         if bucket != parent.bucket[c] || mirror != parent.mirror[c] {
-            refresh_perspective_full(&mut out, net, pos, c);
+            refresh_perspective_full(out, net, pos, c);
             continue;
         }
         out.bucket[c] = bucket;
@@ -691,7 +703,6 @@ pub fn derive_incremental(net: &LegacyNetwork, parent: &AccState, pos: &Position
             }
         }
     }
-    out
 }
 
 /// Evaluates a previously computed accumulator state on `pos`.
@@ -805,6 +816,80 @@ mod tests {
             pos.do_move(m);
             state = derive_incremental(&net, &state, &pos);
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn eval_timing_breakdown() {
+        let raw_path = std::env::var("PIKAFISH_RAW").unwrap_or_else(|_| {
+            r"C:\Users\30938\AppData\Local\Temp\pikafish.raw.nnue".to_string()
+        });
+        let raw = std::fs::read(&raw_path).expect("raw net");
+        let net = LegacyNetwork::parse(&raw).expect("parse legacy net");
+        let mut pos = Position::default();
+        pos.set("rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1")
+            .unwrap();
+        let urandom = std::time::Instant::now;
+        // evaluate_state timing
+        let state = derive_full(&net, &pos);
+        let n = 20000;
+        let t = urandom();
+        let mut acc_val = 0i64;
+        for _ in 0..n {
+            acc_val += evaluate_state(&net, &state, &pos) as i64;
+        }
+        println!("evaluate_state: {:?} per call (sum {})", t.elapsed() / n, acc_val);
+        // derive_incremental timing
+        let moves = crate::movegen::generate_legal(&pos);
+        let mv = moves[0];
+        let mut child = pos.clone();
+        child.do_move(mv);
+        let t = urandom();
+        for _ in 0..n {
+            let st = derive_incremental(&net, &state, &child);
+            std::hint::black_box(&st);
+        }
+        println!("derive_incremental: {:?} per call", t.elapsed() / n);
+        // derive_full timing
+        let t = urandom();
+        for _ in 0..2000 {
+            let st = derive_full(&net, &pos);
+            std::hint::black_box(&st);
+        }
+        println!("derive_full: {:?} per call", t.elapsed() / 2000);
+    }
+
+    #[test]
+    #[ignore]
+    fn transformed_nnz_stats() {
+        let raw_path = std::env::var("PIKAFISH_RAW").unwrap_or_else(|_| {
+            r"C:\Users\30938\AppData\Local\Temp\pikafish.raw.nnue".to_string()
+        });
+        let raw = std::fs::read(&raw_path).expect("raw net");
+        let net = LegacyNetwork::parse(&raw).expect("parse legacy net");
+        let mut pos = Position::default();
+        pos.set("rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1")
+            .unwrap();
+        let mut rng = 0x12345678u64;
+        let mut total_nnz = 0usize;
+        let mut positions = 0usize;
+        for _ in 0..40 {
+            let st = derive_full(&net, &pos);
+            let mut transformed = [0u8; L1];
+            let stm = pos.side_to_move.index();
+            let opp = pos.side_to_move.flip().index();
+            transform_perspective(&st.acc[stm], &mut transformed, 0);
+            transform_perspective(&st.acc[opp], &mut transformed, 1);
+            let nnz = transformed.iter().filter(|&&x| x != 0).count();
+            total_nnz += nnz;
+            positions += 1;
+            let moves = crate::movegen::generate_legal(&pos);
+            if moves.is_empty() { break; }
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            let k = (rng.wrapping_mul(2685821657736338717) as usize) % moves.len();
+            pos.do_move(moves[k]);
+        }
+        println!("avg nnz = {}/1024 over {} positions", total_nnz / positions, positions);
     }
 
     #[test]

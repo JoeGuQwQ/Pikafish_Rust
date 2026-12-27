@@ -240,9 +240,38 @@ fn commands_d_eval_flip() {
 
 #[test]
 fn missing_network_still_handshakes_and_refuses_search() {
+    // Copy the executable into an isolated directory that contains no network file
+    // (the executable directory is also searched for pikafish.nnue).
     let temp = std::env::temp_dir().join("pikafish_rust_no_net_test");
-    let _ = std::fs::create_dir_all(&temp);
-    let mut e = Engine::spawn_in(&temp);
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let exe_name = if cfg!(windows) { "pikafish-rust.exe" } else { "pikafish-rust" };
+    let copied_exe = temp.join(exe_name);
+    std::fs::copy(env!("CARGO_BIN_EXE_pikafish-rust"), &copied_exe).unwrap();
+    let mut child = Command::new(&copied_exe)
+        .current_dir(&temp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn engine copy");
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut e = Engine { child, stdin, rx };
     e.send("uci");
     let lines = e.collect_until(|l| l.trim() == "uciok", 10_000);
     assert!(lines.iter().any(|l| l.trim() == "uciok") || lines.last().unwrap().trim() == "uciok");
