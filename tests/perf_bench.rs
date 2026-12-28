@@ -20,10 +20,10 @@ fn micro_bench() {
     let t = Instant::now();
     let mut x = 0i64;
     for _ in 0..n {
-        let (p, q, r) = net.evaluate_state_parts(&acc, &pos);
-        x += p as i64 + q as i64 + r as i64;
+        let r = net.evaluate_state(&acc, &pos);
+        x += r as i64;
     }
-    println!("evaluate_state_parts: {:.0} ns/call (x={})", t.elapsed().as_nanos() as f64 / n as f64, x);
+    println!("evaluate_state: {:.0} ns/call (x={})", t.elapsed().as_nanos() as f64 / n as f64, x);
     let t = Instant::now();
     let mut full = net.new_acc_state();
     for _ in 0..n {

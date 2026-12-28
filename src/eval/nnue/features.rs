@@ -97,8 +97,8 @@ pub fn index_map(mirror: bool, rotate: bool, s: usize) -> usize {
 // Mid-mirror encoding
 // ---------------------------------------------------------------------------
 
-/// Precomputed legacy mid-mirror encoding for every (piece, square).
-pub fn legacy_mid_encoding_table() -> &'static [[u64; SQUARE_NB]; PIECE_NB] {
+/// Precomputed K6H4 mid-mirror encoding for every (piece, square).
+pub fn k6h4_mid_encoding_table() -> &'static [[u64; SQUARE_NB]; PIECE_NB] {
     static TABLE: OnceLock<[[u64; SQUARE_NB]; PIECE_NB]> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut t = [[0u64; SQUARE_NB]; PIECE_NB];
@@ -107,7 +107,7 @@ pub fn legacy_mid_encoding_table() -> &'static [[u64; SQUARE_NB]; PIECE_NB] {
                 continue;
             }
             for sq in 0..SQUARE_NB {
-                t[pc as usize][sq] = legacy_mid_encoding_piece(pc, sq);
+                t[pc as usize][sq] = k6h4_mid_encoding_piece(pc, sq);
             }
         }
         t
@@ -205,20 +205,14 @@ pub fn mid_encoding(pos: &Position, c: Color, k6h4: bool) -> u64 {
 #[inline]
 pub fn requires_mid_mirror_enc(me: u64, mo: u64) -> bool {
     ((1u64 << 63) & me & mo) != 0
-        && (me < LEGACY_MID_BALANCE || (me == LEGACY_MID_BALANCE && mo < LEGACY_MID_BALANCE))
+        && (me < K6H4_MID_BALANCE || (me == K6H4_MID_BALANCE && mo < K6H4_MID_BALANCE))
 }
 
-pub fn requires_mid_mirror(pos: &Position, c: Color, k6h4: bool) -> bool {
-    if !k6h4 {
-        return requires_mid_mirror_enc(
-            pos.mid_encoding[c.index()],
-            pos.mid_encoding[c.flip().index()],
-        );
-    }
-    let me = mid_encoding(pos, c, true);
-    let mo = mid_encoding(pos, c.flip(), true);
-    ((1u64 << 63) & me & mo) != 0
-        && (me < K6H4_MID_BALANCE || (me == K6H4_MID_BALANCE && mo < K6H4_MID_BALANCE))
+pub fn requires_mid_mirror(pos: &Position, c: Color, _k6h4: bool) -> bool {
+    requires_mid_mirror_enc(
+        pos.mid_encoding[c.index()],
+        pos.mid_encoding[c.flip().index()],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +227,15 @@ pub fn halfka_attack_bucket(pos: &Position, c: Color) -> usize {
     let knight = pos.count_color_type(c, KNIGHT) != 0;
     let cannon = pos.count_color_type(c, CANNON) != 0;
     (rook as usize) * 2 + ((knight || cannon) as usize)
+}
+
+/// Returns `(attack_bucket, king_bucket, mirror)` for a K6H4 perspective.
+pub fn k6h4_feature_bucket(pos: &Position, perspective: Color) -> (usize, usize, bool) {
+    let ksq = pos.king_square(perspective);
+    let oksq = pos.king_square(perspective.flip());
+    let (king_bucket, mirror) = king_bucket(ksq, oksq, requires_mid_mirror(pos, perspective, true));
+    let attack_bucket = k6h4_block(pos, perspective);
+    (attack_bucket, king_bucket, mirror)
 }
 
 /// Returns `(bucket, mirror)` for a perspective.

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use crate::attacks::*;
 use crate::bitboard::*;
 use crate::eval::nnue::features::{
-    legacy_mid_encoding_table, requires_mid_mirror_enc, LEGACY_MID_BALANCE,
+    k6h4_mid_encoding_table, requires_mid_mirror_enc, K6H4_MID_BALANCE,
 };
 use crate::types::*;
 use crate::zobrist;
@@ -133,7 +133,7 @@ impl Default for Position {
             by_color_bb: [0; 2],
             piece_count: [0; 16],
             board_pack: [0u8; 45],
-            mid_encoding: [LEGACY_MID_BALANCE; 2],
+            mid_encoding: [K6H4_MID_BALANCE; 2],
             game_ply: 0,
             side_to_move: Color::White,
             filter: vec![0u8; FILTER_SIZE],
@@ -241,6 +241,7 @@ impl Position {
     }
     #[inline(always)]
     pub fn key(&self) -> Key {
+        let _t = crate::prof::Timer::new(crate::prof::KEY);
         let k = self.st().key;
         self.adjust_key60::<false>(k)
     }
@@ -250,24 +251,54 @@ impl Position {
         let limit = 14 - (AFTER_MOVE as i32);
         let mut key = k;
         if st.rule60 >= limit {
-            key ^= make_key(((st.rule60 - limit) / 8) as u64);
+            key ^= make_key(((st.rule60 - limit) / 8) as u64) << 1;
         }
         if self.filter[(k & (FILTER_SIZE as u64 - 1)) as usize] != 0 {
-            key ^= make_key(14);
+            key ^= make_key(14) << 1;
         }
         key
     }
+    /// Computes the key of the position after `m` without making the move
+    /// (used to prefetch the transposition table entry as early as possible,
+    /// mirroring the reference `Position::prefetch_key`).
+    #[inline]
+    pub fn prefetch_key(&self, m: Move) -> Key {
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let pc = self.board[from];
+        let captured = self.board[to];
+        let mut k = self.st().key ^ zobrist::side();
+        k ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
+        if captured != NO_PIECE {
+            k ^= zobrist::psq(captured, to);
+            return k;
+        }
+        let st = self.st();
+        let limit = 13i32; // 14 - AfterMove(true)
+        let filtered = self.filter[(k & (FILTER_SIZE as u64 - 1)) as usize] != 0;
+        if st.rule60 >= limit {
+            k ^= make_key(((st.rule60 - limit) / 8) as u64) << 1;
+        }
+        if filtered {
+            k ^= make_key(14) << 1;
+        }
+        k
+    }
     #[inline(always)]
     pub fn pawn_key(&self) -> Key {
-        self.st().pawn_key
+        self.st().pawn_key ^ (self.side_to_move as u64)
     }
     #[inline(always)]
     pub fn minor_piece_key(&self) -> Key {
-        self.st().minor_piece_key
+        self.st().minor_piece_key ^ (self.side_to_move as u64)
     }
     #[inline(always)]
     pub fn non_pawn_key(&self, c: Color) -> Key {
-        self.st().non_pawn_key[c.index()]
+        self.st().non_pawn_key[c.index()] ^ (self.side_to_move as u64)
+    }
+    #[inline(always)]
+    pub fn rep_window(&self) -> i32 {
+        self.st().rep_window
     }
     #[inline(always)]
     pub fn empty(&self, s: usize) -> bool {
@@ -332,7 +363,7 @@ impl Position {
         self.piece_count[make_piece(color_of(pc), 0) as usize] += 1;
         let c = color_of(pc).index();
         self.mid_encoding[c] =
-            self.mid_encoding[c].wrapping_add(legacy_mid_encoding_table()[pc as usize][s]);
+            self.mid_encoding[c].wrapping_add(k6h4_mid_encoding_table()[pc as usize][s]);
     }
 
     pub fn remove_piece(&mut self, s: usize) {
@@ -346,7 +377,7 @@ impl Position {
         self.piece_count[make_piece(color_of(pc), 0) as usize] -= 1;
         let c = color_of(pc).index();
         self.mid_encoding[c] =
-            self.mid_encoding[c].wrapping_sub(legacy_mid_encoding_table()[pc as usize][s]);
+            self.mid_encoding[c].wrapping_sub(k6h4_mid_encoding_table()[pc as usize][s]);
     }
 
     #[inline]
@@ -361,7 +392,7 @@ impl Position {
         self.set_pack_nibble(from, 0);
         self.set_pack_nibble(to, pc);
         let c = color_of(pc).index();
-        let tbl = &legacy_mid_encoding_table()[pc as usize];
+        let tbl = &k6h4_mid_encoding_table()[pc as usize];
         self.mid_encoding[c] = self.mid_encoding[c]
             .wrapping_sub(tbl[from])
             .wrapping_add(tbl[to]);
@@ -568,7 +599,7 @@ impl Position {
         if self.side_to_move == Color::Black {
             key ^= zobrist::side();
         }
-        let mut pawn_key = zobrist::no_pawns();
+        let mut pawn_key = 0u64;
         let mut minor_piece_key = 0u64;
         let mut non_pawn_key = [0u64; 2];
         let mut major_material = [0i32; 2];
@@ -986,6 +1017,43 @@ impl Position {
         }
     }
 
+    /// Pseudo-legal validation (piece pattern / friendly capture only; no
+    /// king-safety check), mirroring the reference `Position::pseudo_legal`.
+    #[inline]
+    pub fn pseudo_legal(&self, m: Move) -> bool {
+        if !m.is_ok() {
+            return false;
+        }
+        let from = m.from_sq();
+        let to = m.to_sq();
+        if from >= SQUARE_NB || to >= SQUARE_NB || from == to {
+            return false;
+        }
+        let us = self.side_to_move;
+        let pc = self.board[from];
+        if pc == NO_PIECE || color_of(pc) != us {
+            return false;
+        }
+        if self.pieces_color(us) & square_bb(to) != 0 {
+            return false;
+        }
+        let pt = type_of(pc);
+        let occupied_now = self.pieces();
+        match pt {
+            PAWN => pawn_attacks(us, from) & square_bb(to) != 0,
+            CANNON => {
+                let captures = self.board[to] != NO_PIECE;
+                let attacks = if captures {
+                    cannon_attacks(from, occupied_now)
+                } else {
+                    rook_attacks(from, occupied_now)
+                };
+                attacks & square_bb(to) != 0
+            }
+            _ => self.attacks_from_pattern(pt, from, occupied_now) & square_bb(to) != 0,
+        }
+    }
+
     pub fn legal(&self, m: Move) -> bool {
         if !m.is_ok() {
             return false;
@@ -1051,6 +1119,7 @@ impl Position {
     /// generator already guarantees).
     #[inline]
     pub fn legal_pseudo(&self, m: Move) -> bool {
+        let _t = crate::prof::Timer::new(crate::prof::LEGAL_PSEUDO);
         let us = self.side_to_move;
         let them = us.flip();
         let from = m.from_sq();
@@ -1189,6 +1258,7 @@ impl Position {
         }
 
         // Record dirty piece / threat information for NNUE incremental updates.
+        let _t_thr = crate::prof::Timer::new(crate::prof::DO_MOVE_THREATS);
         dirties.dirty_threats.clear();
         let dp = &mut dirties.dirty_piece;
         dp.pc = pc;
@@ -1215,6 +1285,9 @@ impl Position {
         .1;
         dp.requires_refresh[them.index()] = false;
         dp.requires_refresh[us.index()] = pc == make_piece(us, KING);
+        if pc == make_piece(us, KING) {
+            crate::prof::count(crate::prof::REFRESH_KING, 1);
+        }
 
         if captured != NO_PIECE {
             let bucket_before = self.attack_bucket_raw(them);
@@ -1222,6 +1295,9 @@ impl Position {
             self.swap_piece_dirty(to, pc, &mut dirties.dirty_threats);
             let bucket_after = self.attack_bucket_raw(them);
             dp.requires_refresh[them.index()] |= bucket_before != bucket_after;
+            if bucket_before != bucket_after {
+                crate::prof::count(crate::prof::REFRESH_BUCKET, 1);
+            }
         } else {
             self.move_piece_dirty(from, to, &mut dirties.dirty_threats);
         }
@@ -1242,8 +1318,15 @@ impl Position {
         .1;
         dp.requires_refresh[us.index()] |= mirror_before_us != mirror_after_us;
         dp.requires_refresh[them.index()] |= mirror_before_them != mirror_after_them;
+        if mirror_before_us != mirror_after_us {
+            crate::prof::count(crate::prof::REFRESH_MIRROR, 1);
+        }
+        if mirror_before_them != mirror_after_them {
+            crate::prof::count(crate::prof::REFRESH_MIRROR, 1);
+        }
 
         ns.captured_piece = captured;
+        drop(_t_thr);
         self.side_to_move = them;
 
         ns.checkers_bb = if gives_check {
@@ -1253,8 +1336,12 @@ impl Position {
         };
         ns.piece_placement = self.board_pack;
         self.state_infos[next_idx] = ns;
-        self.threats_cache[next_idx].set([0u128; 8]);
-        self.extra_cache[next_idx].set(ExtraBitboards::default());
+        // Only the sentinel entry / valid flag must be invalidated; avoid
+        // clearing the whole cached bitboards (~350 bytes) on every move.
+        unsafe {
+            (*self.threats_cache[next_idx].as_ptr())[0] = 0;
+            (*self.extra_cache[next_idx].as_ptr()).valid = false;
+        }
     }
 
     pub fn undo_move(&mut self, m: Move) {
@@ -1301,8 +1388,12 @@ impl Position {
         };
         ns.rep_window = 0;
         self.state_infos[next_idx] = ns;
-        self.threats_cache[next_idx].set([0u128; 8]);
-        self.extra_cache[next_idx].set(ExtraBitboards::default());
+        // Only the sentinel entry / valid flag must be invalidated; avoid
+        // clearing the whole cached bitboards (~350 bytes) on every move.
+        unsafe {
+            (*self.threats_cache[next_idx].as_ptr())[0] = 0;
+            (*self.extra_cache[next_idx].as_ptr()).valid = false;
+        }
         self.side_to_move = self.side_to_move.flip();
     }
 
@@ -1321,6 +1412,7 @@ impl Position {
     /// Static exchange evaluation: returns true if the SEE value of `m` is at
     /// least `threshold`. Port of the reference scalar implementation.
     pub fn see_ge(&self, m: Move, threshold: i32) -> bool {
+        let _t = crate::prof::Timer::new(crate::prof::SEE_GE);
         let from = m.from_sq();
         let to = m.to_sq();
         if from >= SQUARE_NB || to >= SQUARE_NB || from == to {
@@ -1331,11 +1423,7 @@ impl Position {
             return false;
         }
         let to_pc = self.board[to];
-        let mut swap = (if to_pc != NO_PIECE {
-            PIECE_VALUE[to_pc as usize]
-        } else {
-            0
-        }) - threshold;
+        let mut swap = PIECE_VALUE[to_pc as usize] - threshold;
         if swap < 0 {
             return false;
         }
@@ -1354,6 +1442,16 @@ impl Position {
         let mut non_cannons = attackers & !self.pieces_type(CANNON);
         let mut cannons = attackers & self.pieces_type(CANNON);
         let mut res = 1i32;
+
+        // If the moved piece uncovers a check or is the screen of a checking
+        // cannon, the checker isn't on `to`, hence capturing the moved piece
+        // is only possible with the king.
+        if ((self.blockers_for_king(stm.flip()) & square_bb(from) != 0
+            || self.check_squares(BISHOP) & square_bb(to) != 0)
+            && (to_pc != NO_PIECE || !aligned(from, to, self.king_square(stm.flip()))))
+        {
+            attackers &= self.pieces_color(stm) | self.pieces_type(KING);
+        }
 
         loop {
             stm = stm.flip();
@@ -1447,8 +1545,13 @@ impl Position {
                 continue;
             }
             // King capture.
+            occupied ^= stm_attackers;
+            non_cannons |=
+                rook_attacks(to, occupied) & (self.pieces_type(KING) | self.pieces_type(ROOK));
+            cannons = cannon_attacks(to, occupied) & self.pieces_type(CANNON);
+            attackers = (non_cannons | cannons) & occupied;
             return if (attackers & !self.pieces_color(stm)) != 0 {
-                res ^ 1 != 0
+                (res ^ 1) != 0
             } else {
                 res != 0
             };
@@ -1665,6 +1768,7 @@ impl Position {
     /// Rule adjudication: repetition, perpetual check/chase, 60-move rule and
     /// insufficient material. Returns true if the game result is decided.
     pub fn rule_judge(&mut self, result: &mut Value, ply: i32) -> bool {
+        let _t = crate::prof::Timer::new(crate::prof::RULE_JUDGE);
         if self.rule_settings.repetition == RepetitionRule::NoJudgement {
             return false;
         }
@@ -1676,13 +1780,9 @@ impl Position {
         let cur_checkers = cur.checkers_bb;
         let cur_place = cur.piece_placement;
         let key_idx = (cur_key & (FILTER_SIZE as u64 - 1)) as usize;
-        let end = (cur_rule60
-            + (cur.check10[Color::White.index()] - 10).max(0)
-            + (cur.check10[Color::Black.index()] - 10).max(0))
-        .min(cur.plies_from_null);
-
-        if end >= 4 && self.filter[key_idx] >= 1 {
-            if self.check_repetition(base, ply, end, result) {
+        let _ = cur_rule60;
+        if cur_rep >= 4 && self.filter[key_idx] >= 1 {
+            if self.check_repetition(base, ply, cur_rep, result) {
                 return true;
             }
         }

@@ -16,31 +16,20 @@ pub fn simple_eval(pos: &Position) -> Value {
         - pos.major_material(o)
 }
 
-/// Applies search-dependent scaling (optimism, complexity and rule60) to the
-/// raw NNUE evaluation, mirroring the reference `scale_evaluation`.
-///
-/// `nnue` is the raw network value; `psqt` and `positional` are the two
-/// components (each divided by `OutputScale`) whose absolute difference drives
-/// the complexity term.
-pub fn scale_evaluation_parts(
-    nnue: Value,
-    psqt: Value,
-    positional: Value,
-    optimism: i32,
-    pos: &Position,
-) -> Value {
-    // Blend optimism and eval with NNUE complexity.
-    let complexity = (psqt - positional).abs();
-    let opt = optimism + (optimism as i64 * complexity as i64 / 467) as i32;
-    let n = nnue - (nnue as i64 * complexity as i64 / 11698) as i32;
-
-    let material = pos.total_major_material();
-    let mut v = n + ((n as i64 * material as i64 + opt as i64 * 13371) / 36220) as i32;
+/// Applies material and rule60 scaling to the raw NNUE eval, mirroring the
+/// reference `scale_evaluation`.
+pub fn scale_evaluation(nnue: Value, pos: &Position) -> Value {
+    let mut v = nnue;
+    let material = PAWN_VALUE * pos.count_type(PAWN)
+        + ADVISOR_VALUE * pos.count_type(ADVISOR)
+        + BISHOP_VALUE * pos.count_type(BISHOP)
+        + pos.total_major_material();
+    v += (material as i64 * v as i64 / 80030) as i32;
 
     // Damp down the evaluation linearly when shuffling.
     v -= (v as i64 * pos.rule60_count() as i64 / 244) as i32;
 
-    // Guarantee evaluation does not hit the mate range.
+    // Guarantee that the evaluation does not hit the mate range.
     v.clamp(VALUE_MATED_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1)
 }
 
@@ -53,7 +42,7 @@ mod tests {
         let mut pos = Position::default();
         pos.set("rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1")
             .unwrap();
-        let v = scale_evaluation_parts(0, 0, 0, 0, &pos);
+        let v = scale_evaluation(0, &pos);
         assert!(v.abs() < VALUE_MATE_IN_MAX_PLY);
     }
 }

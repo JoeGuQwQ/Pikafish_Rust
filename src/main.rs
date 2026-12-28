@@ -1,4 +1,4 @@
-use pikafish_rust::eval::nnue::legacy::{self, Accumulator, LegacyNetwork};
+use pikafish_rust::eval::nnue::k6h4::{self, K6h4Network};
 use pikafish_rust::eval::nnue::zstd;
 use pikafish_rust::position::Position;
 
@@ -25,15 +25,15 @@ fn main() {
     }
     if !args.is_empty() && args[0] == "genfens" && args.len() > 1 {
         let raw = zstd::decompress(&std::fs::read("pikafish.nnue").expect("net")).expect("decompress");
-        let net = LegacyNetwork::parse(&raw).expect("parse");
-        let mut acc = Accumulator::new(&net);
+        let net = K6h4Network::parse(&raw).expect("parse");
         let mut pos = Position::default();
         pos.set("rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1").unwrap();
         let mut rng: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0x12345678u64);
         let n: usize = args[1].parse().unwrap_or(40);
         for _ply in 0..n {
-            let (raw_v, psqt, positional, bucket) = legacy::evaluate_debug(&net, &mut acc, &pos);
-            println!("{} {} {} {} {}", raw_v, psqt, positional, bucket, pos.fen());
+            let state = k6h4::derive_full(&net, &pos);
+            let raw_v = k6h4::evaluate_state(&net, &state, &pos);
+            println!("{} {}", raw_v, pos.fen());
             let moves = pikafish_rust::movegen::generate_legal(&pos);
             if moves.is_empty() {
                 break;

@@ -28,19 +28,13 @@ const fn generate_keys() -> ZobristKeys {
             s ^= s >> 12;
             s ^= s << 25;
             s ^= s >> 27;
-            k.psq[pc][sq] = s.wrapping_mul(2685821657736338717);
+            k.psq[pc][sq] = s.wrapping_mul(2685821657736338717) << 1;
             sq += 1;
         }
         pi += 1;
     }
-    s ^= s >> 12;
-    s ^= s << 25;
-    s ^= s >> 27;
-    k.side = s.wrapping_mul(2685821657736338717);
-    s ^= s >> 12;
-    s ^= s << 25;
-    s ^= s >> 27;
-    k.no_pawns = s.wrapping_mul(2685821657736338717);
+    k.side = 1;
+    k.no_pawns = 0;
     k
 }
 

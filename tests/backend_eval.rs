@@ -42,13 +42,13 @@ fn all_backends_evaluate_identically_on_real_network() {
     let scalar: Vec<_> = states
         .iter()
         .zip(positions.iter())
-        .map(|(st, pos)| net.evaluate_state_parts(st, pos))
+        .map(|(st, pos)| net.evaluate_state(st, pos))
         .collect();
 
     for b in simd::supported_backends() {
         simd::set_backend(b);
         for (i, (st, pos)) in states.iter().zip(positions.iter()).enumerate() {
-            let got = net.evaluate_state_parts(st, pos);
+            let got = net.evaluate_state(st, pos);
             assert_eq!(
                 got, scalar[i],
                 "backend {} position {} mismatch",

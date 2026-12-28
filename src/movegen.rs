@@ -1,4 +1,8 @@
 //! Legal Xiangqi move generation.
+//!
+//! Mirrors the reference master generator: attacks are filtered through
+//! `safeTarget`/`legal_targets` so the emitted moves are already legal, in the
+//! same piece order (PAWN, BISHOP, ADVISOR, KNIGHT, CANNON, ROOK, KING).
 
 use crate::attacks::*;
 use crate::bitboard::*;
@@ -38,10 +42,6 @@ impl MoveList {
         &self.moves[..self.len]
     }
     #[inline(always)]
-    pub fn as_mut_slice(&mut self) -> &mut [Move] {
-        &mut self.moves[..self.len]
-    }
-    #[inline(always)]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -53,20 +53,12 @@ impl MoveList {
     pub fn clear(&mut self) {
         self.len = 0;
     }
-    #[inline(always)]
-    pub fn contains(&self, m: Move) -> bool {
-        self.as_slice().contains(&m)
-    }
 }
 
-impl Default for MoveList {
-    fn default() -> Self {
-        MoveList::new()
-    }
-}
+const ALL_PIECES: u8 = 0;
 
-#[inline(always)]
-fn add_moves(list: &mut MoveList, from: usize, mut b: Bitboard, target: Bitboard) {
+#[inline]
+fn add_targets(list: &mut MoveList, from: usize, mut b: Bitboard, target: Bitboard) {
     b &= target;
     while b != 0 {
         let to = pop_lsb(&mut b);
@@ -74,166 +66,174 @@ fn add_moves(list: &mut MoveList, from: usize, mut b: Bitboard, target: Bitboard
     }
 }
 
-/// Generate pseudo-legal moves of a given type (legality is not checked here).
-/// The piece iteration order and evasion generation mirror the reference
-/// move generator so that move-ordering tie-breaks are identical.
-pub fn generate_pseudo(pos: &Position, ty: GenType, list: &mut MoveList) {
+/// Mirrors the reference `legal_targets<Type>`.
+#[inline]
+fn legal_targets(
+    pos: &Position,
+    occupied: Bitboard,
+    mut checkers: Bitboard,
+    mut target: Bitboard,
+    ty: GenType,
+) -> Bitboard {
+    let us = pos.side_to_move;
+    let ksq = pos.king_square(us);
+    while checkers != 0 {
+        let s = pop_lsb(&mut checkers);
+        let between = between_bb(ksq, s);
+        if type_of(pos.piece_on(s)) == CANNON {
+            target &= (between & !occupied) | square_bb(s);
+        } else {
+            target &= between;
+        }
+    }
+    if ty != GenType::Captures && target != 0 {
+        let mut cannons =
+            rook_attacks(ksq, 0) & pos.pieces_color_type(us.flip(), CANNON);
+        while cannons != 0 {
+            let s = pop_lsb(&mut cannons);
+            let between = between_bb(ksq, s) ^ square_bb(s);
+            if between & occupied == 0 {
+                target &= !between;
+            }
+        }
+    }
+    target
+}
+
+#[inline]
+fn generate_for_piece(
+    pos: &Position,
+    us: Color,
+    pt: u8,
+    ty: GenType,
+    target: Bitboard,
+    occ: Bitboard,
+    constrained: Bitboard,
+    safe_target: Bitboard,
+    list: &mut MoveList,
+) {
+    let them = us.flip();
+    let enemy = pos.pieces_color(them);
+    let mut bb = pos.pieces_color_type(us, pt);
+    let ksq = pos.king_square(us);
+    while bb != 0 {
+        let from = pop_lsb(&mut bb);
+        let move_target = if constrained & square_bb(from) != 0 {
+            target
+        } else {
+            safe_target
+        };
+        let mut b: Bitboard = match pt {
+            PAWN => pawn_attacks(us, from) & move_target,
+            CANNON => {
+                let mut b = 0u128;
+                if ty != GenType::Quiets {
+                    b |= cannon_attacks(from, occ) & enemy;
+                }
+                if ty != GenType::Captures {
+                    b |= rook_attacks(from, occ) & !occ;
+                }
+                b & move_target
+            }
+            ROOK => rook_attacks(from, occ) & move_target,
+            KNIGHT => knight_attacks(from, occ) & move_target,
+            BISHOP => bishop_attacks(from, occ) & move_target,
+            ADVISOR => advisor_attacks(from) & move_target,
+            _ => 0,
+        };
+        if b != 0 && constrained & square_bb(from) != 0 {
+            let occupied = occ ^ square_bb(from);
+            b = legal_targets(
+                pos,
+                occupied,
+                pos.checkers_to(them, ksq, occupied),
+                b,
+                ty,
+            );
+        }
+        while b != 0 {
+            let to = pop_lsb(&mut b);
+            list.push(Move::make(from, to));
+        }
+    }
+}
+
+#[inline]
+fn gen_type(pos: &Position, ty: GenType, list: &mut MoveList) {
     let us = pos.side_to_move;
     let them = us.flip();
     let occ = pos.pieces();
-    let own = pos.pieces_color(us);
-    let enemy = pos.pieces_color(them);
-    let target = match ty {
-        GenType::Captures => enemy,
-        GenType::Quiets => !occ,
-        GenType::All | GenType::Evasions => !own,
-    };
-
-    if ty == GenType::Evasions {
-        let checkers = pos.checkers();
-        if checkers != 0 && (checkers & (checkers - 1)) == 0 {
-            let ksq = pos.king_square(us);
-            let checksq = checkers.trailing_zeros() as usize;
-            let check_pt = type_of(pos.piece_on(checksq));
-            let block_target = between_bb(ksq, checksq) & !own;
-            // Blocking moves and captures of the checking piece.
-            gen_piece_moves(pos, us, ty, block_target, list);
-            // King evasions.
-            let mut b = king_attacks(ksq) & !own;
-            if check_pt == ROOK || check_pt == CANNON {
-                b &= !line_bb(checksq, ksq) | enemy;
-            }
-            let mut bb = b;
-            while bb != 0 {
-                let to = pop_lsb(&mut bb);
-                list.push(Move::make(ksq, to));
-            }
-            // Move the hurdle piece when checked by a cannon.
-            if check_pt == CANNON {
-                let hurdle = between_bb(ksq, checksq) & own;
-                if hurdle != 0 {
-                    let hurdle_sq = hurdle.trailing_zeros() as usize;
-                    let pt = type_of(pos.piece_on(hurdle_sq));
-                    let b2 = if pt == PAWN {
-                        pawn_attacks(us, hurdle_sq) & !line_bb(checksq, hurdle_sq) & !own
-                    } else if pt == CANNON {
-                        (rook_attacks(hurdle_sq, occ) & !line_bb(checksq, hurdle_sq) & !occ)
-                            | (cannon_attacks(hurdle_sq, occ) & enemy)
-                    } else {
-                        attacks_from_pattern(pos, pt, hurdle_sq, occ)
-                            & !line_bb(checksq, hurdle_sq)
-                            & !own
-                    };
-                    let mut bb2 = b2;
-                    while bb2 != 0 {
-                        let to = pop_lsb(&mut bb2);
-                        list.push(Move::make(hurdle_sq, to));
-                    }
-                }
-            }
-            return;
-        }
-        // Multiple checkers: generate all pseudo-legal moves.
-        gen_piece_moves(pos, us, GenType::All, !own, list);
-        let ksq = pos.king_square(us);
-        let mut b = king_attacks(ksq) & !own;
-        while b != 0 {
-            let to = pop_lsb(&mut b);
-            list.push(Move::make(ksq, to));
-        }
-        return;
-    }
-
-    gen_piece_moves(pos, us, ty, target, list);
     let ksq = pos.king_square(us);
+    let target = match ty {
+        GenType::Evasions => !pos.pieces_color(us),
+        GenType::Captures => pos.pieces_color(them),
+        GenType::Quiets | GenType::All => !occ,
+    };
+    let mut constrained = pos.blockers_for_king(us);
+    if ty == GenType::Evasions {
+        let mut checkers = pos.checkers() & pos.pieces_color_type(them, CANNON);
+        while checkers != 0 {
+            let s = pop_lsb(&mut checkers);
+            constrained |= between_bb(ksq, s) & pos.pieces_color(us);
+        }
+    }
+    let safe_target = if ty == GenType::Captures {
+        target
+    } else {
+        legal_targets(
+            pos,
+            occ,
+            if ty == GenType::Evasions {
+                pos.checkers()
+            } else {
+                0
+            },
+            target,
+            ty,
+        )
+    };
+    for &pt in &[PAWN, BISHOP, ADVISOR, KNIGHT, CANNON, ROOK] {
+        generate_for_piece(
+            pos,
+            us,
+            pt,
+            ty,
+            target,
+            occ,
+            constrained,
+            safe_target,
+            list,
+        );
+    }
     let mut b = king_attacks(ksq) & target;
+    if b != 0 {
+        b &= !pos.threats_by(ALL_PIECES);
+    }
     while b != 0 {
         let to = pop_lsb(&mut b);
         list.push(Move::make(ksq, to));
     }
 }
 
-#[inline]
-fn attacks_from_pattern(pos: &Position, pt: u8, from: usize, occ: Bitboard) -> Bitboard {
-    pos.attacks_from_pattern(pt, from, occ)
-}
-
-#[inline]
-fn gen_piece_moves(
-    pos: &Position,
-    us: Color,
-    ty: GenType,
-    target: Bitboard,
-    list: &mut MoveList,
-) {
-    let occ = pos.pieces();
-    let enemy = pos.pieces_color(us.flip());
-    // PAWN
-    let mut bb = pos.pieces_color_type(us, PAWN);
-    while bb != 0 {
-        let from = pop_lsb(&mut bb);
-        add_moves(list, from, pawn_attacks(us, from), target);
-    }
-    // BISHOP
-    let mut bb = pos.pieces_color_type(us, BISHOP);
-    while bb != 0 {
-        let from = pop_lsb(&mut bb);
-        add_moves(list, from, bishop_attacks(from, occ), target);
-    }
-    // ADVISOR
-    let mut bb = pos.pieces_color_type(us, ADVISOR);
-    while bb != 0 {
-        let from = pop_lsb(&mut bb);
-        add_moves(list, from, advisor_attacks(from), target);
-    }
-    // KNIGHT
-    let mut bb = pos.pieces_color_type(us, KNIGHT);
-    while bb != 0 {
-        let from = pop_lsb(&mut bb);
-        add_moves(list, from, knight_attacks(from, occ), target);
-    }
-    // CANNON
-    let mut bb = pos.pieces_color_type(us, CANNON);
-    while bb != 0 {
-        let from = pop_lsb(&mut bb);
-        let mut b = 0u128;
-        if ty != GenType::Quiets {
-            b |= cannon_attacks(from, occ) & enemy;
+/// Generates legal moves of the given type.
+pub fn generate_pseudo(pos: &Position, ty: GenType, list: &mut MoveList) {
+    match ty {
+        GenType::All => {
+            if pos.checkers() != 0 {
+                gen_type(pos, GenType::Evasions, list);
+            } else {
+                gen_type(pos, GenType::Captures, list);
+                gen_type(pos, GenType::Quiets, list);
+            }
         }
-        if ty != GenType::Captures {
-            b |= rook_attacks(from, occ) & !occ;
-        }
-        if ty == GenType::Evasions {
-            b &= target;
-        }
-        add_moves(list, from, b, target);
-    }
-    // ROOK
-    let mut bb = pos.pieces_color_type(us, ROOK);
-    while bb != 0 {
-        let from = pop_lsb(&mut bb);
-        add_moves(list, from, rook_attacks(from, occ), target);
+        _ => gen_type(pos, ty, list),
     }
 }
 
 /// Generate legal moves of the given type, appending them to `list`.
 pub fn generate(pos: &Position, ty: GenType, list: &mut MoveList) {
-    let mut pseudo = MoveList::new();
-    match ty {
-        GenType::All | GenType::Evasions => {
-            if pos.checkers() != 0 {
-                generate_pseudo(pos, GenType::Evasions, &mut pseudo);
-            } else {
-                generate_pseudo(pos, GenType::All, &mut pseudo);
-            }
-        }
-        _ => generate_pseudo(pos, ty, &mut pseudo),
-    }
-    for &m in pseudo.as_slice() {
-        if pos.legal(m) {
-            list.push(m);
-        }
-    }
+    let _t = crate::prof::Timer::new(crate::prof::LEGAL_GEN);
+    generate_pseudo(pos, ty, list);
 }
 
 pub fn generate_legal(pos: &Position) -> Vec<Move> {

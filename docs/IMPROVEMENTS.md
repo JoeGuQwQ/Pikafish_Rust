@@ -195,3 +195,38 @@
   - `tests/backend_eval.rs` 在真实 `pikafish.nnue` 上验证所有硬件支持后端的 `evaluate_state_parts`（含融合路径）与标量后端逐值一致。
 - **跨平台构建**：发布流程同时构建 `linux-aarch64`、`android-aarch64`（arm64-v8a）以及包含 x86_64 + arm64 的 `macos-universal`，ARM 平台自动启用 NEON / dotprod 路径。
 - 说明：官方 universal 版是把多份完整引擎按不同 `-march` 编译后打包、启动实测整段搜索选优；本实现受“纯 Rust stable + 零第三方 crate”约束，采用同一份引擎内的多套 `#[target_feature]` / NEON 内核 + 启动微基准测速选择，效果等价且不增加二进制体积/构建复杂度。
+
+
+## 4.6 性能优化（对齐原版实现，v0.5）
+
+针对 4.3 节暴露的 NPS 差距，对照官方 Pikafish 2026-09-06 源码（`nnue_accumulator.cpp`、`affine_transform_sparse_input.h`、`movepick.cpp`、`position.cpp` 等）逐项对齐实现，并加入可选剖析器（`--features prof`，默认关闭零开销，见 `src/prof.rs`）。改动均在保持数值/棋规/搜索语义一致的前提下完成：
+
+- **累加器刷新策略（对齐 `AccumulatorStack`）**：`ensure_acc` 改为官方语义：`find_last_usable_accumulator`（向前找最近已计算槽位，遇到 `requires_refresh` 的走子即停）→ 有已计算祖先则前向增量推导所有中间槽位；否则在最新槽位做 Finny 刷新并**反向推导**（`backward_update_incremental`，撤销 dirty piece/threat 特征）填充中间槽位并标记为已计算，使后续分支不再重复刷新。起始局面 depth 11 刷新次数由 6,733 降至 3,285（官方 2,368，剩余差值主要来自节点/评估次数差异）。
+- **NNUE 前向推理改为官方两阶段结构**：先做特征变换并写入 1,024 字节 `transformed` 缓冲区 + 256 位“非零 4 字节块”位图（使用官方 `mulhi_epi16` 裁剪技巧与 `cmpgt_epi32`/`movemask` 记录），再用位图索引稀疏命中块做 `dpbusd`/`maddubs` 累加，并按官方做法使用 2 组（AVX-VNNI）/3 组（AVX-512 VNNI）独立累加器打断 dpbusd 延迟链；`fc1`/`fc2` 直接调用对应后端内核，去掉每轮的后端二次分派。旧实现“保存 32 字节再读回 4 字节”的 store-forwarding 停顿与单累加器依赖链被消除：单次 `evaluate_state_parts`（AVX-VNNI）从 ~731 ns 降至 ~371 ns，AVX2 从 ~1,007 ns 降至 ~535 ns。
+- **惰性 MovePicker（对齐 `movepick.cpp`）**：新增 `src/movepick.rs`，实现 TT、好捕获（按需 SEE 过滤并分流到 bad captures）、静着、bad captures、bad quiets 的分阶段“选择排序”式着法拾取，以及 qsearch/probcut 专用阶段；`partial_insertion_sort` 与阈值 `-3330*depth`/`-14000`/`-val/18` 与官方一致。搜索不再提前为所有伪合法着法评分/排序，`legal_pseudo` 调用量下降约 62%。
+- **静着评分批量化**：`mp_score_quiets` 预计算主历史/兵历史/5 层续延历史的基址偏移（`ply-1,2,3,4,6`），内层只做索引加法与查表；其余评分/奖励（将军 SEE 奖励、被更小子力威胁惩罚、低层历史）与官方 `score<QUIETS>` 一致。
+- **累加器增量更新提速**：去掉 `apply_rows_tiled`/`apply_rows_delta_inplace` 在 32-lane 分块循环内对每行重复发出的预取指令（官方仅在行首预取一次，行内流式交给硬件预取器）；增量/反向推导/刷新中的行指针数组改用 `MaybeUninit`（省去每次约 3.3 KB 的栈清零），刷新时的 PSQT 增量改用向量化 `apply_psqt_tiled`。
+- **每步开销削减**：`Position::prefetch_key`（官方同名）在走子前算好子局面 key 以最早发出 TT 预取，`make_move` 同时预取续延修正历史与共享历史/修正历史（`pawn entry`、4 张修正表）；`threats_cache`/`extra_cache` 的失效改为只写哨兵/valid 标志，避免每步清零约 350 字节；TT 簇 `#[repr(align(32))]` 保证 32 字节簇不跨缓存行。
+- **走法状态一致性补充测试**：新增 `tests/acc_consistency.rs` 验证前向/反向增量推导与完整刷新在真实权重下逐值一致；`tests/backend_eval.rs` 继续验证所有 SIMD 后端与标量一致。
+
+**实测（Windows x86_64，Intel Core Ultra 7 356H，单线程、`Hash=16`、进程绑定到同一 P-core CPU 0、`Threads=1`）**：
+
+| 引擎（同机、同权重 `pikafish.nnue`、绑定 CPU 0） | 起始局面 `go depth 11` 节点 | 时间 | NPS |
+| --- | --- | --- | --- |
+| 本实现（优化前，v0.4） | 17,760 | 33–36 ms | ~0.50–0.54M |
+| 本实现（优化后，v0.5） | 19,184 | **29–30 ms** | **~0.66M** |
+| 官方 Pikafish（本地 gcc `-mavxvnni` 构建） | 17,853 | 17 ms | 1.05M |
+| 官方 Pikafish 2026-09-25 发布版（clang universal） | 17,853 | 15–16 ms | ~1.15–1.19M |
+
+另一局面（`position startpos moves h2e2 h9g7`，`go depth 11`）：本实现 34 ms / 705k NPS，官方 gcc 22 ms / 1.04M（节点 23,985 vs 22,799）。`go movetime 800`：本实现约 0.77M NPS（depth 20，619,873 nodes），官方 gcc 构建约 1.04M NPS（depth 21，829,138 nodes）。
+
+剖析结论（`go depth 11`，`--features prof`，按 TSC 周期）：NNUE 评估（累加器 + 前向推理）仍占约 29%，着法拾取 ~12%，`do_move`/脏威胁 ~10%，TT 探测 ~9%，其余为 SEE/合法性/规则判定等。剩余差距的主要原因：① 搜索树节点/评估次数仍比官方多约 10–25%（depth 5 起存在搜索不稳定差异，部分来自 TT 命中率差异）；② 官方 universal 版为整段引擎按目标 `-march` 编译（本机为 clang + `-flto -funroll-loops`），而本实现除 SIMD 内核外均按 x86-64 基线编译（`Cargo.toml` 未设 target-cpu）；③ TT 探测延迟在本机上仍显著高于官方构建（与表大小相关，预取效果有限）。
+
+复现方式：
+
+```sh
+cargo build --release
+cargo build --release --features prof   # 开启周期级剖析（搜索结束输出各段统计）
+cargo test --release --test micro_bench -- --ignored --nocapture
+```
+（`bench/uci_bench.mjs` 提供按深度/限时的双引擎对照脚本；Windows 下建议用 `start /affinity` 或自行绑定核心以排除大小核调度噪声。）

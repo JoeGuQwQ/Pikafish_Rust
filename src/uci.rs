@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::bitboard::*;
 use crate::eval::nnue::{Network, DEFAULT_NETWORK_NAME};
-use crate::eval::scale_evaluation_parts;
+use crate::eval::scale_evaluation;
 use crate::movegen::{self, perft};
 use crate::position::Position;
 use crate::search::{
@@ -52,7 +52,7 @@ impl Default for UciOptions {
             hash_mb: 16,
             ponder: false,
             multi_pv: 1,
-            move_overhead: 30,
+            move_overhead: 10,
             nodestime: 0,
             skill_level: 20,
             mate_threat_depth: 10,
@@ -64,7 +64,7 @@ impl Default for UciOptions {
             uci_elo: 1280,
             score_type: "Elo".to_string(),
             lu_output: true,
-            uci_show_wdl: true,
+            uci_show_wdl: false,
             eval_file: DEFAULT_NETWORK_NAME.to_string(),
         }
     }
@@ -478,25 +478,12 @@ impl UciEngine {
             return;
         }
         let net = self.network.clone().unwrap();
-        let mut acc = net.new_accumulator();
-        let optimism = 0;
-        let (raw, psqt, positional, bucket) = net.evaluate_debug(&self.pos, &mut acc);
-        let _ = (psqt, positional);
-        // Recompute via the accumulator path to obtain the same split the
-        // search uses (debug helper returns pre-scaled components).
-        let stm = self.pos.side_to_move.index();
-        let opp = self.pos.side_to_move.flip().index();
-        let _ = (stm, opp);
-        let (p_part, q_part, raw2) = {
-            let mut state = net.new_acc_state();
-            let mut cache = net.new_acc_cache();
-            net.refresh_perspective_cached(&mut state, &self.pos, 0, &mut cache);
-            net.refresh_perspective_cached(&mut state, &self.pos, 1, &mut cache);
-            net.evaluate_state_parts(&state, &self.pos)
-        };
-        let _ = raw2;
-        let scaled = scale_evaluation_parts(raw, p_part, q_part, optimism, &self.pos);
-        println!("\nNNUE bucket: {} (psqt {}, positional {})", bucket, psqt, positional);
+        let mut state = net.new_acc_state();
+        let mut cache = net.new_acc_cache();
+        net.refresh_perspective_cached(&mut state, &self.pos, 0, &mut cache);
+        net.refresh_perspective_cached(&mut state, &self.pos, 1, &mut cache);
+        let raw = net.evaluate_state(&state, &self.pos);
+        let scaled = scale_evaluation(raw, &self.pos);
         println!(
             "NNUE evaluation          {} (side to move, internal units)",
             raw
@@ -509,9 +496,8 @@ impl UciEngine {
             0.01 * to_cp(raw_white, &self.pos) as f64
         );
         println!(
-            "Final evaluation      {:.2} (white side) [with scaled NNUE, optimism {}]",
-            0.01 * to_cp(scaled_white, &self.pos) as f64,
-            optimism
+            "Final evaluation      {:.2} (white side) [with scaled NNUE, ...]",
+            0.01 * to_cp(scaled_white, &self.pos) as f64
         );
         println!("Raw network output: {}", raw);
     }
@@ -566,25 +552,9 @@ impl UciEngine {
         println!("option name Clear Hash type button");
         println!("option name Ponder type check default false");
         println!("option name MultiPV type spin default 1 min 1 max 128");
-        println!("option name Move Overhead type spin default 30 min 0 max 5000");
+        println!("option name Move Overhead type spin default 10 min 0 max 5000");
         println!("option name nodestime type spin default 0 min 0 max 10000");
-        println!("option name Skill Level type spin default 20 min 0 max 20");
-        println!("option name Mate Threat Depth type spin default 10 min 0 max 10");
-        println!(
-            "option name Repetition Rule type combo default AsianRule var AsianRule var ChineseRule var SkyRule var ComputerRule var YitianRule var AllowChase var NoJudgement"
-        );
-        println!(
-            "option name Draw Rule type combo default None var None var DrawAsBlackWin var DrawAsRedWin var DrawRepAsBlackWin var DrawRepAsRedWin"
-        );
-        println!("option name Sixty Move Rule type check default true");
-        println!("option name Rule60MaxPly type spin default 120 min 1 max 150");
-        println!("option name UCI_LimitStrength type check default false");
-        println!("option name UCI_Elo type spin default 1280 min 1280 max 3133");
-        println!(
-            "option name ScoreType type combo default Elo var Elo var PawnValueNormalized var Raw"
-        );
-        println!("option name LU_Output type check default true");
-        println!("option name UCI_ShowWDL type check default true");
+        println!("option name UCI_ShowWDL type check default false");
         println!("option name EvalFile type string default pikafish.nnue");
     }
 
@@ -725,64 +695,6 @@ impl UciEngine {
             },
             "uci_showwdl" => match parse_check(&value) {
                 Some(v) => self.opts.uci_show_wdl = v,
-                None => return,
-            },
-            "skill level" => match parse_spin(&value, 0, 20) {
-                Some(v) => self.opts.skill_level = v,
-                None => return,
-            },
-            "mate threat depth" => match parse_spin(&value, 0, 10) {
-                Some(v) => self.opts.mate_threat_depth = v,
-                None => return,
-            },
-            "repetition rule" => {
-                let valid = [
-                    "AsianRule",
-                    "ChineseRule",
-                    "SkyRule",
-                    "ComputerRule",
-                    "YitianRule",
-                    "AllowChase",
-                    "NoJudgement",
-                ];
-                if valid.contains(&value.as_str()) {
-                    self.opts.repetition_rule = value;
-                }
-            }
-            "draw rule" => {
-                let valid = [
-                    "None",
-                    "DrawAsBlackWin",
-                    "DrawAsRedWin",
-                    "DrawRepAsBlackWin",
-                    "DrawRepAsRedWin",
-                ];
-                if valid.contains(&value.as_str()) {
-                    self.opts.draw_rule = value;
-                }
-            }
-            "sixty move rule" => match parse_check(&value) {
-                Some(v) => self.opts.sixty_move_rule = v,
-                None => return,
-            },
-            "rule60maxply" => match parse_spin(&value, 1, 150) {
-                Some(v) => self.opts.rule60_max_ply = v,
-                None => return,
-            },
-            "uci_limitstrength" => match parse_check(&value) {
-                Some(v) => self.opts.uci_limit_strength = v,
-                None => return,
-            },
-            "uci_elo" => match parse_spin(&value, 1280, 3133) {
-                Some(v) => self.opts.uci_elo = v,
-                None => return,
-            },
-            "scoretype" => match ScoreType::from_str(&value) {
-                Some(_) => self.opts.score_type = value,
-                None => return,
-            },
-            "lu_output" => match parse_check(&value) {
-                Some(v) => self.opts.lu_output = v,
                 None => return,
             },
             _ => {

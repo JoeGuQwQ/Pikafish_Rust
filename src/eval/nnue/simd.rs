@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
-use crate::eval::nnue::legacy::L1;
+use crate::eval::nnue::k6h4::L1;
 
 /// Selected SIMD backend. Tiers mirror the official universal build targets.
 #[repr(u8)]
@@ -751,15 +751,6 @@ unsafe fn apply_rows_tiled_avx2(
     use std::arch::x86_64::*;
     let mut chunk = 0usize;
     while chunk + 32 <= L1 {
-        // Prefetch the next cache line (2 chunks ahead) of every active row.
-        if chunk + 128 < L1 {
-            for &row in add_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-            for &row in sub_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-        }
         let mut acc0 = _mm256_loadu_si256(input.as_ptr().add(chunk) as *const __m256i);
         let mut acc1 = _mm256_loadu_si256(input.as_ptr().add(chunk + 16) as *const __m256i);
         for &row in add_rows {
@@ -1049,14 +1040,6 @@ unsafe fn apply_rows_delta_inplace_avx2(
     use std::arch::x86_64::*;
     let mut chunk = 0usize;
     while chunk + 32 <= L1 {
-        if chunk + 128 < L1 {
-            for &row in add_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-            for &row in sub_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-        }
         let mut acc0 = _mm256_loadu_si256(acc.as_ptr().add(chunk) as *const __m256i);
         let mut acc1 = _mm256_loadu_si256(acc.as_ptr().add(chunk + 16) as *const __m256i);
         for &row in add_rows {
@@ -1673,14 +1656,6 @@ unsafe fn apply_rows_tiled_avx512(
     use std::arch::x86_64::*;
     let mut chunk = 0usize;
     while chunk + 32 <= L1 {
-        if chunk + 128 < L1 {
-            for &row in add_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-            for &row in sub_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-        }
         let mut acc = _mm512_loadu_si512(input.as_ptr().add(chunk) as *const __m512i);
         for &row in add_rows {
             let b = _mm256_loadu_si256(row.add(chunk) as *const __m256i);
@@ -1775,14 +1750,6 @@ unsafe fn apply_rows_delta_inplace_avx512(
     use std::arch::x86_64::*;
     let mut chunk = 0usize;
     while chunk + 32 <= L1 {
-        if chunk + 128 < L1 {
-            for &row in add_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-            for &row in sub_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-        }
         let mut v = _mm512_loadu_si512(acc.as_ptr().add(chunk) as *const __m512i);
         for &row in add_rows {
             let b = _mm256_loadu_si256(row.add(chunk) as *const __m256i);
@@ -1911,7 +1878,7 @@ unsafe fn fc0_chunks_avx512_impl(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn propagate_fc1_fc2_avx2(
+pub unsafe fn propagate_fc1_fc2_avx2(
     fc0_out: &[i32; 32],
     fc1_weights: &[i8],
     fc1_bias: &[i32; 32],
@@ -1964,7 +1931,7 @@ unsafe fn propagate_fc1_fc2_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn propagate_fc1_fc2_avx512_vnni(
+pub unsafe fn propagate_fc1_fc2_avx512_vnni(
     fc0_out: &[i32; 32],
     fc1_weights: &[i8],
     fc1_bias: &[i32; 32],
@@ -2007,7 +1974,7 @@ unsafe fn propagate_fc1_fc2_avx512_vnni(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
-unsafe fn propagate_fc1_fc2_avx512(
+pub unsafe fn propagate_fc1_fc2_avx512(
     fc0_out: &[i32; 32],
     fc1_weights: &[i8],
     fc1_bias: &[i32; 32],
@@ -2215,14 +2182,6 @@ unsafe fn apply_rows_tiled_sse(
     use std::arch::x86_64::*;
     let mut chunk = 0usize;
     while chunk + 16 <= L1 {
-        if chunk + 128 < L1 {
-            for &row in add_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-            for &row in sub_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-        }
         let mut a0 = _mm_loadu_si128(input.as_ptr().add(chunk) as *const __m128i);
         let mut a1 = _mm_loadu_si128(input.as_ptr().add(chunk + 8) as *const __m128i);
         for &row in add_rows {
@@ -2345,14 +2304,6 @@ unsafe fn apply_rows_delta_inplace_sse(
     use std::arch::x86_64::*;
     let mut chunk = 0usize;
     while chunk + 16 <= L1 {
-        if chunk + 128 < L1 {
-            for &row in add_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-            for &row in sub_rows {
-                prefetch_line(row.add(chunk + 128));
-            }
-        }
         let mut a0 = _mm_loadu_si128(acc.as_ptr().add(chunk) as *const __m128i);
         let mut a1 = _mm_loadu_si128(acc.as_ptr().add(chunk + 8) as *const __m128i);
         for &row in add_rows {

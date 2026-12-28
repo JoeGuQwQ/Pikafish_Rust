@@ -1,11 +1,12 @@
 //! Shared lock-free transposition table.
 //!
-//! Mirrors the reference layout: 32-byte clusters of three 10-byte entries
-//! (`key16`, `depth8`, packed generation/bound/pv, `move16`, `value16`,
-//! `eval16`). All accesses are relaxed atomics, matching the reference's racy
-//! but non-blocking design in safe Rust.
+//! Mirrors the reference master layout: 32-byte clusters of three 8-byte
+//! entries (`depth8`, packed generation/bound/pv, `move16`, `value16`,
+//! `eval16`) plus a single u64 holding the low 21 bits of the three keys.
+//! All accesses are relaxed atomics, matching the reference's racy but
+//! non-blocking design.
 
-use std::sync::atomic::{AtomicI16, AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI16, AtomicU16, AtomicU64, AtomicU8, Ordering};
 
 use crate::types::*;
 
@@ -22,9 +23,10 @@ const PV_SHIFT: u8 = BOUND_SHIFT + 2;
 const PV_MASK: u8 = 1 << PV_SHIFT;
 
 const CLUSTER_SIZE: usize = 3;
+const KEY_BITS: u32 = 21;
+const KEY_MASK: u64 = (1u64 << KEY_BITS) - 1;
 
 struct TTEntry {
-    key16: AtomicU16,
     depth8: AtomicU8,
     gen_bound8: AtomicU8,
     move16: AtomicU16,
@@ -35,7 +37,6 @@ struct TTEntry {
 impl Default for TTEntry {
     fn default() -> TTEntry {
         TTEntry {
-            key16: AtomicU16::new(0),
             depth8: AtomicU8::new(0),
             gen_bound8: AtomicU8::new(0),
             move16: AtomicU16::new(0),
@@ -48,7 +49,6 @@ impl Default for TTEntry {
 impl TTEntry {
     #[inline]
     fn clear(&self) {
-        self.key16.store(0, Ordering::Relaxed);
         self.depth8.store(0, Ordering::Relaxed);
         self.gen_bound8.store(0, Ordering::Relaxed);
         self.move16.store(0, Ordering::Relaxed);
@@ -60,61 +60,20 @@ impl TTEntry {
     fn relative_age(&self, generation: u8) -> u8 {
         (generation.wrapping_sub(self.gen_bound8.load(Ordering::Relaxed))) & GENERATION_MASK
     }
-
-    #[inline]
-    fn save(
-        &self,
-        key: Key,
-        value: Value,
-        pv: bool,
-        bound: u8,
-        depth: i32,
-        mv: Move,
-        eval: Value,
-        generation: u8,
-    ) {
-        let key16 = (key & 0xffff) as u16;
-        if mv.is_ok() || key16 != self.key16.load(Ordering::Relaxed) {
-            self.move16.store(mv.raw(), Ordering::Relaxed);
-        }
-        let depth8 = self.depth8.load(Ordering::Relaxed) as i32;
-        let age = self.relative_age(generation);
-        let old_gen_bound = self.gen_bound8.load(Ordering::Relaxed);
-        let old_bound = (old_gen_bound & BOUND_MASK) >> BOUND_SHIFT;
-        let d8 = (depth - DEPTH_NONE).clamp(1, 255);
-        if bound == BOUND_EXACT
-            || key16 != self.key16.load(Ordering::Relaxed)
-            || depth - DEPTH_NONE + 2 * i32::from(pv) > depth8 - 4
-            || age != 0
-        {
-            self.key16.store(key16, Ordering::Relaxed);
-            self.depth8.store(d8 as u8, Ordering::Relaxed);
-            self.gen_bound8.store(
-                generation | (bound << BOUND_SHIFT) | (u8::from(pv) << PV_SHIFT),
-                Ordering::Relaxed,
-            );
-            self.value16.store(value as i16, Ordering::Relaxed);
-            self.eval16.store(eval as i16, Ordering::Relaxed);
-        } else if depth8 + DEPTH_NONE >= 5 && old_bound != BOUND_EXACT {
-            let v16 = self.value16.load(Ordering::Relaxed) as i32;
-            if v16.abs() < VALUE_INFINITE && is_decisive(v16) {
-                self.depth8.store((depth8 - 1).max(0) as u8, Ordering::Relaxed);
-            }
-        }
-    }
 }
 
-#[repr(C)]
+/// 32-byte cluster: packed 63-bit keys plus three 8-byte entries.
+#[repr(C, align(32))]
 struct Cluster {
+    keys: AtomicU64,
     entry: [TTEntry; CLUSTER_SIZE],
-    _padding: [u8; 2],
 }
 
 impl Default for Cluster {
     fn default() -> Cluster {
         Cluster {
+            keys: AtomicU64::new(0),
             entry: [TTEntry::default(), TTEntry::default(), TTEntry::default()],
-            _padding: [0; 2],
         }
     }
 }
@@ -167,6 +126,7 @@ impl TranspositionTable {
 
     pub fn clear(&self) {
         for c in &self.clusters {
+            c.keys.store(0, Ordering::Relaxed);
             for e in &c.entry {
                 e.clear();
             }
@@ -203,13 +163,20 @@ impl TranspositionTable {
     }
 
     /// Probes the table for `key`. Returns the probe result and the index of
-    /// the entry the reference writer would target (matching entry if present,
-    /// otherwise the least valuable entry in the cluster).
+    /// the entry the reference writer would target.
     pub fn probe_entry(&self, key: Key, ply: i32, rule60: i32) -> (Option<TTProbe>, usize) {
+        let _t = crate::prof::Timer::new(crate::prof::TT_PROBE);
         let cluster = &self.clusters[self.cluster_of(key)];
-        let key16 = (key & 0xffff) as u16;
-        for (i, e) in cluster.entry.iter().enumerate() {
-            if e.key16.load(Ordering::Relaxed) == key16 {
+        let key21 = key & KEY_MASK;
+        const KEY_LSB: u64 = 1u64 | (1u64 << KEY_BITS) | (1u64 << (2 * KEY_BITS));
+        const KEY_MSB: u64 = KEY_LSB << (KEY_BITS - 1);
+        let keys = cluster.keys.load(Ordering::Relaxed);
+        let key_xors = keys ^ (KEY_LSB.wrapping_mul(key21));
+        let matches = (key_xors.wrapping_sub(KEY_LSB)) & !key_xors & KEY_MSB;
+        if matches != 0 {
+            let i = ((matches.trailing_zeros() >> 4) as usize).wrapping_sub(1);
+            if i < CLUSTER_SIZE {
+                let e = &cluster.entry[i];
                 let depth8 = e.depth8.load(Ordering::Relaxed);
                 if depth8 == 0 {
                     return (None, i);
@@ -266,18 +233,45 @@ impl TranspositionTable {
         ply: i32,
         is_pv: bool,
     ) {
+        let _t = crate::prof::Timer::new(crate::prof::TT_STORE);
         let cluster = &self.clusters[self.cluster_of(key)];
+        let idx = entry_idx.min(CLUSTER_SIZE - 1);
         let generation = self.generation.load(Ordering::Relaxed);
-        cluster.entry[entry_idx.min(CLUSTER_SIZE - 1)].save(
-            key,
-            value_to_tt(value, ply),
-            is_pv,
-            bound,
-            depth,
-            mv,
-            eval,
-            generation,
-        );
+        let entry = &cluster.entry[idx];
+        let shift = (KEY_BITS as usize) * idx;
+        let keys = cluster.keys.load(Ordering::Relaxed);
+        let key_diff = ((keys >> shift) ^ key) & KEY_MASK;
+        if mv.is_ok() || key_diff != 0 {
+            entry.move16.store(mv.raw(), Ordering::Relaxed);
+        }
+        let depth8 = entry.depth8.load(Ordering::Relaxed) as i32;
+        let d8 = (depth - DEPTH_NONE).clamp(1, 255);
+        let age = entry.relative_age(generation);
+        let old_gen_bound = entry.gen_bound8.load(Ordering::Relaxed);
+        let old_bound = (old_gen_bound & BOUND_MASK) >> BOUND_SHIFT;
+        if bound == BOUND_EXACT
+            || key_diff != 0
+            || depth - DEPTH_NONE + 2 * i32::from(is_pv) > depth8 - 4
+            || age != 0
+        {
+            cluster
+                .keys
+                .store(keys ^ (key_diff << shift), Ordering::Relaxed);
+            entry.depth8.store(d8 as u8, Ordering::Relaxed);
+            entry.gen_bound8.store(
+                generation | (bound << BOUND_SHIFT) | (u8::from(is_pv) << PV_SHIFT),
+                Ordering::Relaxed,
+            );
+            entry.value16.store(value_to_tt(value, ply) as i16, Ordering::Relaxed);
+            entry.eval16.store(eval as i16, Ordering::Relaxed);
+        } else if depth8 + DEPTH_NONE >= 5 && old_bound != BOUND_EXACT {
+            let v16 = entry.value16.load(Ordering::Relaxed) as i32;
+            if v16.abs() < VALUE_INFINITE && is_decisive(v16) {
+                entry
+                    .depth8
+                    .store((depth8 - 1).max(0) as u8, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Stores an entry, choosing the replacement target at call time.

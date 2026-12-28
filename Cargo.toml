@@ -13,6 +13,9 @@ path = "src/lib.rs"
 name = "pikafish-rust"
 path = "src/main.rs"
 
+[features]
+prof = []
+
 [profile.release]
 opt-level = 3
 lto = "thin"
