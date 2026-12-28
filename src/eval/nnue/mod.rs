@@ -100,11 +100,62 @@ impl Network {
         let raw = zstd::decompress(&compressed)
             .map_err(|e| NetError(format!("cannot decompress '{}': {}", path.display(), e)))?;
         let (kind, architecture) = load_raw(&raw)?;
-        Ok(Network {
+        let net = Network {
             kind,
             path: path.to_path_buf(),
             architecture,
-        })
+        };
+        net.select_fastest_backend();
+        Ok(net)
+    }
+
+    /// Benchmarks the supported SIMD backends once per process on the loaded
+    /// network and selects the fastest one (mirroring the reference universal
+    /// binary's startup speed test).
+    pub fn select_fastest_backend(&self) {
+        static SELECTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        SELECTED.get_or_init(|| {
+            let cands = simd::supported_backends();
+            if cands.len() <= 1 {
+                simd::set_backend(cands[0]);
+                return;
+            }
+            let mut pos = Position::default();
+            if pos
+                .set("rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1")
+                .is_err()
+            {
+                simd::set_backend(cands[cands.len() - 1]);
+                return;
+            }
+            let mut best = cands[0];
+            let mut best_time = u128::MAX;
+            for &b in &cands {
+                simd::set_backend(b);
+                let mut cache = self.new_acc_cache();
+                let mut acc = self.derive_full_cached(&pos, &mut cache);
+                let _ = self.evaluate_state_parts(&acc, &pos);
+                let mut best_round = u128::MAX;
+                for _ in 0..2 {
+                    let t = std::time::Instant::now();
+                    for _ in 0..150 {
+                        acc = self.derive_full_cached(&pos, &mut cache);
+                    }
+                    for _ in 0..300 {
+                        let _ = self.evaluate_state_parts(&acc, &pos);
+                    }
+                    let el = t.elapsed().as_nanos();
+                    if el < best_round {
+                        best_round = el;
+                    }
+                }
+                if best_round < best_time {
+                    best_time = best_round;
+                    best = b;
+                }
+            }
+            simd::set_backend(best);
+        });
     }
 
     /// Searches for the network file: current working directory first, then the

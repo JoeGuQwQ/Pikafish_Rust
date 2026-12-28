@@ -177,3 +177,15 @@
 - 深度 4 起仍存在搜索不稳定性差异（官方本身在全根搜索与单根 `searchmoves` 下也会出现不同分数），本轮已修正多处确定性差异，但尚未做到逐节点一致；深度 11 节点数已基本一致（17,760 vs 17,853）。
 - NPS 相比本轮重写前有所下降（更完整的每节点历史/排序/TT/累加器逻辑 + 原子共享历史），后续优化方向：TT probe 打包读取、累加器刷新/增量内核向量化、减少每节点栈数组清零与历史原子访问开销。
 - 注：4.3 节中“官方使用 K6H4 新格式权重”的判断有误；官方 2026-09-25 二进制与本仓库使用的是同一旧格式权重（`HalfKAv2_hm + FullThreats`），差异来自官方仓库后续 master 已迁移到 K6H4。
+
+
+## 4.5 多 SIMD 变体与启动测速（类似官方 universal 版）
+
+- **新增后端**：`Scalar` / `AVX2` / `AVX-VNNI` / `AVX-512BW`（AVX512F+BW+VL）/ `AVX-512 VNNI`（AVX512F+BW+VL+VNNI）。
+- **AVX-512BW 内核**：32 lane i16 的行加减/合并（`add_i8_row`/`sub_i8_row`/`apply_rows_tiled`/`add_rows_inplace`/`apply_rows_delta_inplace`/`add_acc_into`）、32 lane 特征变换（`_mm512_cvtepi16_epi8` 直接输出 32 字节，无需 pack/permute）、16 lane i32 PSQT 行操作（单寄存器完成）。
+- **AVX-512 VNNI 内核**：`fc0` 稀疏 4 输入分块 `_mm512_dpbusd_epi32`（每条指令 16 个输出，32 输出仅需 2 条）、`fc1/fc2` 512-bit VNNI 点积、融合 `evaluate_state_fused_avx512_vnni`。
+- **AVX-512 非 VNNI 路径**：`_mm512_maddubs_epi16` + `_mm512_madd_epi16` 实现同布局的 `fc0/fc1/fc2` 与融合内核。
+- **AVX2 非 VNNI 补齐**：`propagate_fc1_fc2_avx2`（此前无 VNNI 时 fc1/fc2 回退标量）。
+- **启动自动测速**：`Network::load_file` 成功后调用 `Network::select_fastest_backend()`（每进程一次，`OnceLock`），对硬件支持的所有后端用真实网络权重运行一段代表性混合负载（`derive_full_cached` + `evaluate_state_parts`，两轮取较小值）并选择最快的；结果通过 `info string SIMD backend: <name>` 输出。无 AVX-512 的机器（如本机 i7-14700KF）会自动选择 `avxvnni`。
+- **一致性测试**：`simd::tests::all_supported_backends_match_scalar` 对所有硬件支持后端逐一验证行加减、特征变换（含 nnz）、点积、tiled 行操作、PSQT、fc0 稀疏分块、fc1/fc2 与标量逐位一致。
+- 说明：官方 universal 版是把多份完整引擎按不同 `-march` 编译后打包、启动实测整段搜索选优；本实现受“纯 Rust stable + 零第三方 crate”约束，采用同一份引擎内的多套 `#[target_feature]` 内核 + 启动微基准测速选择，效果等价且不增加二进制体积/构建复杂度。

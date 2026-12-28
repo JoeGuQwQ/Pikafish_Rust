@@ -4,10 +4,101 @@
 //! kernels are selected at runtime when the CPU supports them and must produce
 //! bitwise-identical results to the scalar implementations.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use crate::eval::nnue::legacy::L1;
 
+/// Selected SIMD backend. The best supported backend is chosen at startup by
+/// benchmarking (see `Network::select_fastest_backend`).
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend {
+    Scalar = 0,
+    Avx2 = 1,
+    AvxVnni = 2,
+    Avx512 = 3,
+    Avx512Vnni = 4,
+}
+
+const BACKEND_AUTO: u8 = 255;
+static BACKEND: AtomicU8 = AtomicU8::new(BACKEND_AUTO);
+static AUTO_BACKEND: OnceLock<Backend> = OnceLock::new();
+
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Scalar => "scalar",
+            Backend::Avx2 => "avx2",
+            Backend::AvxVnni => "avxvnni",
+            Backend::Avx512 => "avx512bw",
+            Backend::Avx512Vnni => "avx512vnni",
+        }
+    }
+}
+
+#[inline]
+fn decode_backend(v: u8) -> Backend {
+    match v {
+        1 => Backend::Avx2,
+        2 => Backend::AvxVnni,
+        3 => Backend::Avx512,
+        4 => Backend::Avx512Vnni,
+        _ => Backend::Scalar,
+    }
+}
+
+/// Returns the hardware-supported backends, from slowest to fastest priority.
+pub fn supported_backends() -> Vec<Backend> {
+    let mut out = vec![Backend::Scalar];
+    #[cfg(target_arch = "x86_64")]
+    {
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        if avx2 {
+            out.push(Backend::Avx2);
+            if std::is_x86_feature_detected!("avxvnni") {
+                out.push(Backend::AvxVnni);
+            }
+            let avx512 = std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512bw")
+                && std::is_x86_feature_detected!("avx512vl");
+            if avx512 {
+                out.push(Backend::Avx512);
+                if std::is_x86_feature_detected!("avx512vnni") {
+                    out.push(Backend::Avx512Vnni);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Forces the active backend (used during startup benchmarking and tests).
+pub fn set_backend(b: Backend) {
+    BACKEND.store(b as u8, Ordering::Relaxed);
+}
+
+/// The currently active backend. Resolves to the fastest supported backend
+/// when no benchmark has run yet.
+#[inline]
+pub fn backend() -> Backend {
+    let v = BACKEND.load(Ordering::Relaxed);
+    if v != BACKEND_AUTO {
+        return decode_backend(v);
+    }
+    *AUTO_BACKEND.get_or_init(|| {
+        let b = supported_backends().into_iter().last().unwrap_or(Backend::Scalar);
+        BACKEND.store(b as u8, Ordering::Relaxed);
+        b
+    })
+}
+
+#[inline]
+pub fn selected_backend_name() -> &'static str {
+    backend().name()
+}
+
+/// Hardware capability checks (kept for tests and feature gating).
 #[inline]
 pub fn avxvnni_available() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -29,6 +120,36 @@ pub fn avx2_available() -> bool {
     {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub fn avx512_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512bw")
+                && std::is_x86_feature_detected!("avx512vl")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub fn avx512vnni_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        avx512_available() && std::is_x86_feature_detected!("avx512vnni")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -79,11 +200,16 @@ pub fn add_i8_row(acc: &mut [i16; L1], row: &[i8]) {
     debug_assert!(row.len() >= L1);
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                add_i8_row_avx2(acc, row);
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { add_i8_row_avx512(acc, row) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe { add_i8_row_avx2(acc, row) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     add_i8_row_scalar(acc, row);
@@ -125,11 +251,16 @@ pub fn sub_i8_row(acc: &mut [i16; L1], row: &[i8]) {
     debug_assert!(row.len() >= L1);
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                sub_i8_row_avx2(acc, row);
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { sub_i8_row_avx512(acc, row) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe { sub_i8_row_avx2(acc, row) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     sub_i8_row_scalar(acc, row);
@@ -171,11 +302,16 @@ pub fn transform_perspective(acc: &[i16; L1], out: &mut [u8; L1], perspective: u
     let offset = (L1 / 2) * perspective;
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                transform_perspective_avx2(acc, out, offset);
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { transform_perspective_avx512(acc, out, offset) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe { transform_perspective_avx2(acc, out, offset) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     transform_perspective_scalar(acc, out, offset);
@@ -201,11 +337,16 @@ pub fn transform_perspective_nnz(
     let offset = (L1 / 2) * perspective;
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                transform_perspective_nnz_avx2(acc, out, offset, nnz, nnz_len);
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { transform_perspective_nnz_avx512(acc, out, offset, nnz, nnz_len) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe { transform_perspective_nnz_avx2(acc, out, offset, nnz, nnz_len) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     for j in 0..L1 / 2 {
@@ -315,11 +456,12 @@ unsafe fn transform_perspective_avx2(acc: &[i16; L1], out: &mut [u8; L1], offset
 pub fn dot_u8_i8(input: &[u8], row: &[i8], len: usize) -> i32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if avxvnni_available() {
-            return unsafe { dot_u8_i8_vnni(input, row, len) };
-        }
-        if avx2_available() {
-            return unsafe { dot_u8_i8_avx2(input, row, len) };
+        match backend() {
+            Backend::Avx512Vnni => return unsafe { dot_u8_i8_avx512_vnni(input, row, len) },
+            Backend::Avx512 => return unsafe { dot_u8_i8_avx512(input, row, len) },
+            Backend::AvxVnni => return unsafe { dot_u8_i8_vnni(input, row, len) },
+            Backend::Avx2 => return unsafe { dot_u8_i8_avx2(input, row, len) },
+            Backend::Scalar => {}
         }
     }
     dot_u8_i8_scalar(input, row, len)
@@ -404,11 +546,16 @@ pub fn apply_rows_tiled(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                apply_rows_tiled_avx2(input, output, add_rows, sub_rows);
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { apply_rows_tiled_avx512(input, output, add_rows, sub_rows) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe { apply_rows_tiled_avx2(input, output, add_rows, sub_rows) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     output.copy_from_slice(input);
@@ -488,11 +635,16 @@ pub fn apply_psqt_tiled(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() && !add_rows.is_empty() || !sub_rows.is_empty() {
-            unsafe {
-                apply_psqt_tiled_avx2(input, output, add_rows, sub_rows);
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { apply_psqt_tiled_avx512(input, output, add_rows, sub_rows) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe { apply_psqt_tiled_avx2(input, output, add_rows, sub_rows) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     output.copy_from_slice(input);
@@ -536,11 +688,16 @@ unsafe fn apply_psqt_tiled_avx2(
 pub fn add_rows_inplace(acc: &mut [i16; L1], rows: &[*const i8]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                add_rows_inplace_avx2(acc, rows);
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { add_rows_inplace_avx512(acc, rows) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe { add_rows_inplace_avx2(acc, rows) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     for &row in rows {
@@ -589,11 +746,16 @@ unsafe fn add_rows_inplace_avx2(acc: &mut [i16; L1], rows: &[*const i8]) {
 pub fn add_psqt_inplace(psqt: &mut [i32; 16], rows: &[*const i32]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                add_psqt_inplace_avx2(psqt, rows);
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { add_psqt_inplace_avx512(psqt, rows) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe { add_psqt_inplace_avx2(psqt, rows) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     for &row in rows {
@@ -626,11 +788,16 @@ pub fn apply_rows_delta_inplace(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                apply_rows_delta_inplace_avx2(acc, add_rows, sub_rows);
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { apply_rows_delta_inplace_avx512(acc, add_rows, sub_rows) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe { apply_rows_delta_inplace_avx2(acc, add_rows, sub_rows) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     for &row in add_rows {
@@ -700,25 +867,32 @@ unsafe fn apply_rows_delta_inplace_avx2(
 pub fn add_acc_into(dst: &mut [i16; L1], src: &[i16; L1]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                use std::arch::x86_64::*;
-                let mut i = 0usize;
-                while i + 16 <= L1 {
-                    let a = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
-                    let b = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
-                    _mm256_storeu_si256(
-                        dst.as_mut_ptr().add(i) as *mut __m256i,
-                        _mm256_add_epi16(a, b),
-                    );
-                    i += 16;
-                }
-                while i < L1 {
-                    dst[i] = dst[i].wrapping_add(src[i]);
-                    i += 1;
-                }
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { add_acc_into_avx512(dst, src) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe {
+                    use std::arch::x86_64::*;
+                    let mut i = 0usize;
+                    while i + 16 <= L1 {
+                        let a = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
+                        let b = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+                        _mm256_storeu_si256(
+                            dst.as_mut_ptr().add(i) as *mut __m256i,
+                            _mm256_add_epi16(a, b),
+                        );
+                        i += 16;
+                    }
+                    while i < L1 {
+                        dst[i] = dst[i].wrapping_add(src[i]);
+                        i += 1;
+                    }
+                }
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     for i in 0..L1 {
@@ -729,20 +903,27 @@ pub fn add_acc_into(dst: &mut [i16; L1], src: &[i16; L1]) {
 pub fn add_psqt_into(dst: &mut [i32; 16], src: &[i32; 16]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if avx2_available() {
-            unsafe {
-                use std::arch::x86_64::*;
-                let a0 = _mm256_loadu_si256(dst.as_ptr() as *const __m256i);
-                let a1 = _mm256_loadu_si256(dst.as_ptr().add(8) as *const __m256i);
-                let b0 = _mm256_loadu_si256(src.as_ptr() as *const __m256i);
-                let b1 = _mm256_loadu_si256(src.as_ptr().add(8) as *const __m256i);
-                _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(a0, b0));
-                _mm256_storeu_si256(
-                    dst.as_mut_ptr().add(8) as *mut __m256i,
-                    _mm256_add_epi32(a1, b1),
-                );
+        match backend() {
+            Backend::Avx512Vnni | Backend::Avx512 => {
+                unsafe { add_psqt_into_avx512(dst, src) };
+                return;
             }
-            return;
+            Backend::AvxVnni | Backend::Avx2 => {
+                unsafe {
+                    use std::arch::x86_64::*;
+                    let a0 = _mm256_loadu_si256(dst.as_ptr() as *const __m256i);
+                    let a1 = _mm256_loadu_si256(dst.as_ptr().add(8) as *const __m256i);
+                    let b0 = _mm256_loadu_si256(src.as_ptr() as *const __m256i);
+                    let b1 = _mm256_loadu_si256(src.as_ptr().add(8) as *const __m256i);
+                    _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(a0, b0));
+                    _mm256_storeu_si256(
+                        dst.as_mut_ptr().add(8) as *mut __m256i,
+                        _mm256_add_epi32(a1, b1),
+                    );
+                }
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     for i in 0..16 {
@@ -761,17 +942,24 @@ pub fn fc0_chunks_avx2(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if avxvnni_available() {
-            unsafe {
-                fc0_chunks_vnni(fc0_c, transformed, chunks, out);
+        match backend() {
+            Backend::Avx512Vnni => {
+                unsafe { fc0_chunks_avx512_vnni(fc0_c, transformed, chunks, out) };
+                return;
             }
-            return;
-        }
-        if avx2_available() {
-            unsafe {
-                fc0_chunks_avx2_impl(fc0_c, transformed, chunks, out);
+            Backend::Avx512 => {
+                unsafe { fc0_chunks_avx512_impl(fc0_c, transformed, chunks, out) };
+                return;
             }
-            return;
+            Backend::AvxVnni => {
+                unsafe { fc0_chunks_vnni(fc0_c, transformed, chunks, out) };
+                return;
+            }
+            Backend::Avx2 => {
+                unsafe { fc0_chunks_avx2_impl(fc0_c, transformed, chunks, out) };
+                return;
+            }
+            Backend::Scalar => {}
         }
     }
     for &c in chunks {
@@ -874,6 +1062,68 @@ unsafe fn fc0_chunks_avx2_impl(
 }
 
 
+/// Safe dispatcher for the post-fc0 propagation.
+#[inline]
+pub fn propagate_fc1_fc2(
+    fc0_out: &[i32; 32],
+    fc1_weights: &[i8],
+    fc1_bias: &[i32; 32],
+    fc2_weights: &[i8],
+    fc2_bias: i32,
+) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match backend() {
+            Backend::Avx512Vnni => {
+                return unsafe {
+                    propagate_fc1_fc2_avx512_vnni(
+                        fc0_out,
+                        fc1_weights,
+                        fc1_bias,
+                        fc2_weights,
+                        fc2_bias,
+                    )
+                }
+            }
+            Backend::Avx512 => {
+                return unsafe {
+                    propagate_fc1_fc2_avx512(
+                        fc0_out,
+                        fc1_weights,
+                        fc1_bias,
+                        fc2_weights,
+                        fc2_bias,
+                    )
+                }
+            }
+            Backend::AvxVnni => {
+                return unsafe {
+                    propagate_fc1_fc2_vnni(
+                        fc0_out,
+                        fc1_weights,
+                        fc1_bias,
+                        fc2_weights,
+                        fc2_bias,
+                    )
+                }
+            }
+            Backend::Avx2 => {
+                return unsafe {
+                    propagate_fc1_fc2_avx2(
+                        fc0_out,
+                        fc1_weights,
+                        fc1_bias,
+                        fc2_weights,
+                        fc2_bias,
+                    )
+                }
+            }
+            Backend::Scalar => {}
+        }
+    }
+    propagate_fc1_fc2_scalar(fc0_out, fc1_weights, fc1_bias, fc2_weights, fc2_bias)
+}
+
 /// Runs the post-fc0 part of the legacy architecture: pair activations for
 /// fc0 -> fc1 (64->32) -> pair activations -> fc2 (128->1), returning the raw
 /// `fwd_out` (before the 600*OutputScale scaling). Weights are output-major.
@@ -963,6 +1213,555 @@ pub fn propagate_fc1_fc2_scalar(
     sum + (fc0_out[30] - fc0_out[31])
 }
 
+
+// =========================================================================
+// AVX-512 kernels (AVX-512BW and AVX-512 VNNI variants)
+// =========================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn add_i8_row_avx512(acc: &mut [i16; L1], row: &[i8]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 32 <= L1 {
+        let bytes = _mm256_loadu_si256(row.as_ptr().add(i) as *const __m256i);
+        let w = _mm512_cvtepi8_epi16(bytes);
+        let a = _mm512_loadu_si512(acc.as_ptr().add(i) as *const __m512i);
+        _mm512_storeu_si512(acc.as_mut_ptr().add(i) as *mut __m512i, _mm512_add_epi16(a, w));
+        i += 32;
+    }
+    while i < L1 {
+        acc[i] = acc[i].wrapping_add(row[i] as i16);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn sub_i8_row_avx512(acc: &mut [i16; L1], row: &[i8]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 32 <= L1 {
+        let bytes = _mm256_loadu_si256(row.as_ptr().add(i) as *const __m256i);
+        let w = _mm512_cvtepi8_epi16(bytes);
+        let a = _mm512_loadu_si512(acc.as_ptr().add(i) as *const __m512i);
+        _mm512_storeu_si512(acc.as_mut_ptr().add(i) as *mut __m512i, _mm512_sub_epi16(a, w));
+        i += 32;
+    }
+    while i < L1 {
+        acc[i] = acc[i].wrapping_sub(row[i] as i16);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn transform_perspective_avx512(acc: &[i16; L1], out: &mut [u8; L1], offset: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_si512();
+    let maxv = _mm512_set1_epi16(255);
+    let mut j = 0usize;
+    while j + 32 <= L1 / 2 {
+        let a = _mm512_loadu_si512(acc.as_ptr().add(j) as *const __m512i);
+        let b = _mm512_loadu_si512(acc.as_ptr().add(j + L1 / 2) as *const __m512i);
+        let a = _mm512_min_epi16(_mm512_max_epi16(a, zero), maxv);
+        let b = _mm512_min_epi16(_mm512_max_epi16(b, zero), maxv);
+        let q = _mm512_srli_epi16(_mm512_mullo_epi16(a, b), 9);
+        let packed = _mm512_cvtepi16_epi8(q);
+        _mm256_storeu_si256(out.as_mut_ptr().add(offset + j) as *mut __m256i, packed);
+        j += 32;
+    }
+    while j < L1 / 2 {
+        let sum0 = (acc[j] as i32).clamp(0, 255);
+        let sum1 = (acc[j + L1 / 2] as i32).clamp(0, 255);
+        out[offset + j] = ((sum0 * sum1) / 512) as u8;
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn transform_perspective_nnz_avx512(
+    acc: &[i16; L1],
+    out: &mut [u8; L1],
+    offset: usize,
+    nnz: &mut [u16; L1],
+    nnz_len: &mut usize,
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_si512();
+    let maxv = _mm512_set1_epi16(255);
+    let z8 = _mm256_setzero_si256();
+    let mut j = 0usize;
+    let mut n = *nnz_len;
+    while j + 32 <= L1 / 2 {
+        let a = _mm512_loadu_si512(acc.as_ptr().add(j) as *const __m512i);
+        let b = _mm512_loadu_si512(acc.as_ptr().add(j + L1 / 2) as *const __m512i);
+        let a = _mm512_min_epi16(_mm512_max_epi16(a, zero), maxv);
+        let b = _mm512_min_epi16(_mm512_max_epi16(b, zero), maxv);
+        let q = _mm512_srli_epi16(_mm512_mullo_epi16(a, b), 9);
+        let packed = _mm512_cvtepi16_epi8(q);
+        _mm256_storeu_si256(out.as_mut_ptr().add(offset + j) as *mut __m256i, packed);
+        let mut nz = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(packed, z8)) as u32);
+        while nz != 0 {
+            let b = nz.trailing_zeros() as usize;
+            if n < L1 {
+                nnz[n] = (offset + j + b) as u16;
+                n += 1;
+            }
+            nz &= nz - 1;
+        }
+        j += 32;
+    }
+    *nnz_len = n;
+    while j < L1 / 2 {
+        let sum0 = (acc[j] as i32).clamp(0, 255);
+        let sum1 = (acc[j + L1 / 2] as i32).clamp(0, 255);
+        let v = ((sum0 * sum1) / 512) as u8;
+        out[offset + j] = v;
+        if v != 0 && *nnz_len < L1 {
+            nnz[*nnz_len] = (offset + j) as u16;
+            *nnz_len += 1;
+        }
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn dot_u8_i8_avx512_vnni(input: &[u8], row: &[i8], len: usize) -> i32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm512_setzero_si512();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let x = _mm512_loadu_si512(input.as_ptr().add(i) as *const __m512i);
+        let w = _mm512_loadu_si512(row.as_ptr().add(i) as *const __m512i);
+        acc = _mm512_dpbusd_epi32(acc, x, w);
+        i += 64;
+    }
+    let mut lanes = [0i32; 16];
+    _mm512_storeu_si512(lanes.as_mut_ptr() as *mut __m512i, acc);
+    let mut sum: i32 = lanes.iter().sum();
+    while i < len {
+        sum = sum.wrapping_add((input[i] as i32) * (row[i] as i32));
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn dot_u8_i8_avx512(input: &[u8], row: &[i8], len: usize) -> i32 {
+    use std::arch::x86_64::*;
+    let ones = _mm512_set1_epi16(1);
+    let mut acc = _mm512_setzero_si512();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let x = _mm512_loadu_si512(input.as_ptr().add(i) as *const __m512i);
+        let w = _mm512_loadu_si512(row.as_ptr().add(i) as *const __m512i);
+        let p = _mm512_maddubs_epi16(x, w);
+        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(p, ones));
+        i += 64;
+    }
+    let mut lanes = [0i32; 16];
+    _mm512_storeu_si512(lanes.as_mut_ptr() as *mut __m512i, acc);
+    let mut sum: i32 = lanes.iter().sum();
+    while i < len {
+        sum = sum.wrapping_add((input[i] as i32) * (row[i] as i32));
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn apply_rows_tiled_avx512(
+    input: &[i16; L1],
+    output: &mut [i16; L1],
+    add_rows: &[*const i8],
+    sub_rows: &[*const i8],
+) {
+    use std::arch::x86_64::*;
+    let mut chunk = 0usize;
+    while chunk + 32 <= L1 {
+        if chunk + 128 < L1 {
+            for &row in add_rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+            for &row in sub_rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+        }
+        let mut acc = _mm512_loadu_si512(input.as_ptr().add(chunk) as *const __m512i);
+        for &row in add_rows {
+            let b = _mm256_loadu_si256(row.add(chunk) as *const __m256i);
+            acc = _mm512_add_epi16(acc, _mm512_cvtepi8_epi16(b));
+        }
+        for &row in sub_rows {
+            let b = _mm256_loadu_si256(row.add(chunk) as *const __m256i);
+            acc = _mm512_sub_epi16(acc, _mm512_cvtepi8_epi16(b));
+        }
+        _mm512_storeu_si512(output.as_mut_ptr().add(chunk) as *mut __m512i, acc);
+        chunk += 32;
+    }
+    while chunk < L1 {
+        let mut v = input[chunk];
+        for &row in add_rows {
+            v = v.wrapping_add(*row.add(chunk) as i16);
+        }
+        for &row in sub_rows {
+            v = v.wrapping_sub(*row.add(chunk) as i16);
+        }
+        output[chunk] = v;
+        chunk += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn apply_psqt_tiled_avx512(
+    input: &[i32; 16],
+    output: &mut [i32; 16],
+    add_rows: &[*const i32],
+    sub_rows: &[*const i32],
+) {
+    use std::arch::x86_64::*;
+    let mut acc = _mm512_loadu_si512(input.as_ptr() as *const __m512i);
+    for &row in add_rows {
+        acc = _mm512_add_epi32(acc, _mm512_loadu_si512(row as *const __m512i));
+    }
+    for &row in sub_rows {
+        acc = _mm512_sub_epi32(acc, _mm512_loadu_si512(row as *const __m512i));
+    }
+    _mm512_storeu_si512(output.as_mut_ptr() as *mut __m512i, acc);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn add_rows_inplace_avx512(acc: &mut [i16; L1], rows: &[*const i8]) {
+    use std::arch::x86_64::*;
+    let mut chunk = 0usize;
+    while chunk + 32 <= L1 {
+        if chunk + 128 < L1 {
+            for &row in rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+        }
+        let mut v = _mm512_loadu_si512(acc.as_ptr().add(chunk) as *const __m512i);
+        for &row in rows {
+            let b = _mm256_loadu_si256(row.add(chunk) as *const __m256i);
+            v = _mm512_add_epi16(v, _mm512_cvtepi8_epi16(b));
+        }
+        _mm512_storeu_si512(acc.as_mut_ptr().add(chunk) as *mut __m512i, v);
+        chunk += 32;
+    }
+    while chunk < L1 {
+        let mut v = acc[chunk];
+        for &row in rows {
+            v = v.wrapping_add(*row.add(chunk) as i16);
+        }
+        acc[chunk] = v;
+        chunk += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn add_psqt_inplace_avx512(psqt: &mut [i32; 16], rows: &[*const i32]) {
+    use std::arch::x86_64::*;
+    let mut acc = _mm512_loadu_si512(psqt.as_ptr() as *const __m512i);
+    for &row in rows {
+        acc = _mm512_add_epi32(acc, _mm512_loadu_si512(row as *const __m512i));
+    }
+    _mm512_storeu_si512(psqt.as_mut_ptr() as *mut __m512i, acc);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn apply_rows_delta_inplace_avx512(
+    acc: &mut [i16; L1],
+    add_rows: &[*const i8],
+    sub_rows: &[*const i8],
+) {
+    use std::arch::x86_64::*;
+    let mut chunk = 0usize;
+    while chunk + 32 <= L1 {
+        if chunk + 128 < L1 {
+            for &row in add_rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+            for &row in sub_rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+        }
+        let mut v = _mm512_loadu_si512(acc.as_ptr().add(chunk) as *const __m512i);
+        for &row in add_rows {
+            let b = _mm256_loadu_si256(row.add(chunk) as *const __m256i);
+            v = _mm512_add_epi16(v, _mm512_cvtepi8_epi16(b));
+        }
+        for &row in sub_rows {
+            let b = _mm256_loadu_si256(row.add(chunk) as *const __m256i);
+            v = _mm512_sub_epi16(v, _mm512_cvtepi8_epi16(b));
+        }
+        _mm512_storeu_si512(acc.as_mut_ptr().add(chunk) as *mut __m512i, v);
+        chunk += 32;
+    }
+    while chunk < L1 {
+        let mut v = acc[chunk];
+        for &row in add_rows {
+            v = v.wrapping_add(*row.add(chunk) as i16);
+        }
+        for &row in sub_rows {
+            v = v.wrapping_sub(*row.add(chunk) as i16);
+        }
+        acc[chunk] = v;
+        chunk += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn add_acc_into_avx512(dst: &mut [i16; L1], src: &[i16; L1]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 32 <= L1 {
+        let a = _mm512_loadu_si512(dst.as_ptr().add(i) as *const __m512i);
+        let b = _mm512_loadu_si512(src.as_ptr().add(i) as *const __m512i);
+        _mm512_storeu_si512(dst.as_mut_ptr().add(i) as *mut __m512i, _mm512_add_epi16(a, b));
+        i += 32;
+    }
+    while i < L1 {
+        dst[i] = dst[i].wrapping_add(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn add_psqt_into_avx512(dst: &mut [i32; 16], src: &[i32; 16]) {
+    use std::arch::x86_64::*;
+    let a = _mm512_loadu_si512(dst.as_ptr() as *const __m512i);
+    let b = _mm512_loadu_si512(src.as_ptr() as *const __m512i);
+    _mm512_storeu_si512(dst.as_mut_ptr() as *mut __m512i, _mm512_add_epi32(a, b));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn fc0_chunks_avx512_vnni(
+    fc0_c: &[i8],
+    transformed: &[u8; L1],
+    chunks: &[u16],
+    out: &mut [i32; 32],
+) {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm512_setzero_si512();
+    let mut a1 = _mm512_setzero_si512();
+    let wp = fc0_c.as_ptr();
+    for &c in chunks {
+        let ci = c as usize;
+        let x = u32::from_le_bytes([
+            transformed[ci * 4],
+            transformed[ci * 4 + 1],
+            transformed[ci * 4 + 2],
+            transformed[ci * 4 + 3],
+        ]) as i32;
+        let xv = _mm512_set1_epi32(x);
+        let w = wp.add(ci * 128);
+        a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_loadu_si512(w as *const __m512i));
+        a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_loadu_si512(w.add(64) as *const __m512i));
+    }
+    let mut buf = [0i32; 32];
+    _mm512_storeu_si512(buf.as_mut_ptr() as *mut __m512i, a0);
+    _mm512_storeu_si512(buf.as_mut_ptr().add(16) as *mut __m512i, a1);
+    for j in 0..32 {
+        out[j] = out[j].wrapping_add(buf[j]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn fc0_chunks_avx512_impl(
+    fc0_c: &[i8],
+    transformed: &[u8; L1],
+    chunks: &[u16],
+    out: &mut [i32; 32],
+) {
+    use std::arch::x86_64::*;
+    let ones = _mm512_set1_epi16(1);
+    let mut a0 = _mm512_setzero_si512();
+    let mut a1 = _mm512_setzero_si512();
+    let wp = fc0_c.as_ptr();
+    for &c in chunks {
+        let ci = c as usize;
+        let x = u32::from_le_bytes([
+            transformed[ci * 4],
+            transformed[ci * 4 + 1],
+            transformed[ci * 4 + 2],
+            transformed[ci * 4 + 3],
+        ]) as i32;
+        let xv = _mm512_set1_epi32(x);
+        let w = wp.add(ci * 128);
+        let w0 = _mm512_loadu_si512(w as *const __m512i);
+        let w1 = _mm512_loadu_si512(w.add(64) as *const __m512i);
+        a0 = _mm512_add_epi32(
+            a0,
+            _mm512_madd_epi16(_mm512_maddubs_epi16(xv, w0), ones),
+        );
+        a1 = _mm512_add_epi32(
+            a1,
+            _mm512_madd_epi16(_mm512_maddubs_epi16(xv, w1), ones),
+        );
+    }
+    let mut buf = [0i32; 32];
+    _mm512_storeu_si512(buf.as_mut_ptr() as *mut __m512i, a0);
+    _mm512_storeu_si512(buf.as_mut_ptr().add(16) as *mut __m512i, a1);
+    for j in 0..32 {
+        out[j] = out[j].wrapping_add(buf[j]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn propagate_fc1_fc2_avx2(
+    fc0_out: &[i32; 32],
+    fc1_weights: &[i8],
+    fc1_bias: &[i32; 32],
+    fc2_weights: &[i8],
+    fc2_bias: i32,
+) -> i32 {
+    use std::arch::x86_64::*;
+    let mut concat = [0u8; 128];
+    for i in 0..32 {
+        let x = fc0_out[i] as i64;
+        concat[i] = (((x * x) >> 21).min(127)) as u8;
+        concat[32 + i] = ((fc0_out[i] >> 7).clamp(0, 127)) as u8;
+    }
+    let ones = _mm256_set1_epi16(1);
+    let mut fc1_out = [0i32; 32];
+    let inp0 = _mm256_loadu_si256(concat.as_ptr() as *const __m256i);
+    let inp1 = _mm256_loadu_si256(concat.as_ptr().add(32) as *const __m256i);
+    for j in 0..32 {
+        let w = fc1_weights.as_ptr().add(j * 64);
+        let w0 = _mm256_loadu_si256(w as *const __m256i);
+        let w1 = _mm256_loadu_si256(w.add(32) as *const __m256i);
+        let mut acc = _mm256_madd_epi16(_mm256_maddubs_epi16(inp0, w0), ones);
+        acc = _mm256_add_epi32(
+            acc,
+            _mm256_madd_epi16(_mm256_maddubs_epi16(inp1, w1), ones),
+        );
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+        fc1_out[j] = fc1_bias[j].wrapping_add(lanes.iter().sum::<i32>());
+    }
+    for i in 0..32 {
+        let x = fc1_out[i] as i64;
+        concat[64 + i] = (((x * x) >> 19).min(127)) as u8;
+        concat[96 + i] = ((fc1_out[i] >> 6).clamp(0, 127)) as u8;
+    }
+    let mut acc = _mm256_setzero_si256();
+    for k in 0..4 {
+        let x = _mm256_loadu_si256(concat.as_ptr().add(k * 32) as *const __m256i);
+        let w = _mm256_loadu_si256(fc2_weights.as_ptr().add(k * 32) as *const __m256i);
+        acc = _mm256_add_epi32(
+            acc,
+            _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones),
+        );
+    }
+    let mut lanes = [0i32; 8];
+    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+    let fc2_out = fc2_bias.wrapping_add(lanes.iter().sum::<i32>());
+    fc2_out + (fc0_out[30] - fc0_out[31])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn propagate_fc1_fc2_avx512_vnni(
+    fc0_out: &[i32; 32],
+    fc1_weights: &[i8],
+    fc1_bias: &[i32; 32],
+    fc2_weights: &[i8],
+    fc2_bias: i32,
+) -> i32 {
+    use std::arch::x86_64::*;
+    let mut concat = [0u8; 128];
+    for i in 0..32 {
+        let x = fc0_out[i] as i64;
+        concat[i] = (((x * x) >> 21).min(127)) as u8;
+        concat[32 + i] = ((fc0_out[i] >> 7).clamp(0, 127)) as u8;
+    }
+    let zero = _mm512_setzero_si512();
+    let inp = _mm512_loadu_si512(concat.as_ptr() as *const __m512i);
+    let mut fc1_out = [0i32; 32];
+    for j in 0..32 {
+        let w = _mm512_loadu_si512(fc1_weights.as_ptr().add(j * 64) as *const __m512i);
+        let acc = _mm512_dpbusd_epi32(zero, inp, w);
+        let mut lanes = [0i32; 16];
+        _mm512_storeu_si512(lanes.as_mut_ptr() as *mut __m512i, acc);
+        fc1_out[j] = fc1_bias[j].wrapping_add(lanes.iter().sum::<i32>());
+    }
+    for i in 0..32 {
+        let x = fc1_out[i] as i64;
+        concat[64 + i] = (((x * x) >> 19).min(127)) as u8;
+        concat[96 + i] = ((fc1_out[i] >> 6).clamp(0, 127)) as u8;
+    }
+    let x0 = _mm512_loadu_si512(concat.as_ptr() as *const __m512i);
+    let w0 = _mm512_loadu_si512(fc2_weights.as_ptr() as *const __m512i);
+    let mut acc = _mm512_dpbusd_epi32(zero, x0, w0);
+    let x1 = _mm512_loadu_si512(concat.as_ptr().add(64) as *const __m512i);
+    let w1 = _mm512_loadu_si512(fc2_weights.as_ptr().add(64) as *const __m512i);
+    acc = _mm512_dpbusd_epi32(acc, x1, w1);
+    let mut lanes = [0i32; 16];
+    _mm512_storeu_si512(lanes.as_mut_ptr() as *mut __m512i, acc);
+    let fc2_out = fc2_bias.wrapping_add(lanes.iter().sum::<i32>());
+    fc2_out + (fc0_out[30] - fc0_out[31])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn propagate_fc1_fc2_avx512(
+    fc0_out: &[i32; 32],
+    fc1_weights: &[i8],
+    fc1_bias: &[i32; 32],
+    fc2_weights: &[i8],
+    fc2_bias: i32,
+) -> i32 {
+    use std::arch::x86_64::*;
+    let mut concat = [0u8; 128];
+    for i in 0..32 {
+        let x = fc0_out[i] as i64;
+        concat[i] = (((x * x) >> 21).min(127)) as u8;
+        concat[32 + i] = ((fc0_out[i] >> 7).clamp(0, 127)) as u8;
+    }
+    let ones = _mm512_set1_epi16(1);
+    let inp = _mm512_loadu_si512(concat.as_ptr() as *const __m512i);
+    let mut fc1_out = [0i32; 32];
+    for j in 0..32 {
+        let w = _mm512_loadu_si512(fc1_weights.as_ptr().add(j * 64) as *const __m512i);
+        let p = _mm512_maddubs_epi16(inp, w);
+        let acc = _mm512_madd_epi16(p, ones);
+        let mut lanes = [0i32; 16];
+        _mm512_storeu_si512(lanes.as_mut_ptr() as *mut __m512i, acc);
+        fc1_out[j] = fc1_bias[j].wrapping_add(lanes.iter().sum::<i32>());
+    }
+    for i in 0..32 {
+        let x = fc1_out[i] as i64;
+        concat[64 + i] = (((x * x) >> 19).min(127)) as u8;
+        concat[96 + i] = ((fc1_out[i] >> 6).clamp(0, 127)) as u8;
+    }
+    let x0 = _mm512_loadu_si512(concat.as_ptr() as *const __m512i);
+    let w0 = _mm512_loadu_si512(fc2_weights.as_ptr() as *const __m512i);
+    let p0 = _mm512_maddubs_epi16(x0, w0);
+    let mut acc = _mm512_madd_epi16(p0, ones);
+    let x1 = _mm512_loadu_si512(concat.as_ptr().add(64) as *const __m512i);
+    let w1 = _mm512_loadu_si512(fc2_weights.as_ptr().add(64) as *const __m512i);
+    let p1 = _mm512_maddubs_epi16(x1, w1);
+    acc = _mm512_add_epi32(acc, _mm512_madd_epi16(p1, ones));
+    let mut lanes = [0i32; 16];
+    _mm512_storeu_si512(lanes.as_mut_ptr() as *mut __m512i, acc);
+    let fc2_out = fc2_bias.wrapping_add(lanes.iter().sum::<i32>());
+    fc2_out + (fc0_out[30] - fc0_out[31])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1029,6 +1828,188 @@ mod tests {
             };
             assert_eq!(vnni, scalar);
         }
+    }
+
+    #[test]
+    fn all_supported_backends_match_scalar() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let lcg = |seed: &mut u64| -> u64 {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *seed
+        };
+        let row1: Vec<i8> = (0..L1).map(|_| (lcg(&mut seed) % 256) as i8).collect();
+        let row2: Vec<i8> = (0..L1).map(|_| (lcg(&mut seed) % 256) as i8).collect();
+        let base: Vec<i16> = (0..L1)
+            .map(|_| ((lcg(&mut seed) % 3000) as i16) - 1500)
+            .collect();
+        let mut psqt_base = [0i32; 16];
+        for v in psqt_base.iter_mut() {
+            *v = ((lcg(&mut seed) % 10000) as i32) - 5000;
+        }
+        let prow1: Vec<i32> = (0..16).map(|_| ((lcg(&mut seed) % 10000) as i32) - 5000).collect();
+        let prow2: Vec<i32> = (0..16).map(|_| ((lcg(&mut seed) % 10000) as i32) - 5000).collect();
+        let transformed: Vec<u8> = (0..L1).map(|_| (lcg(&mut seed) % 128) as u8).collect();
+        let mut transformed_arr = [0u8; L1];
+        transformed_arr.copy_from_slice(&transformed);
+        let chunks: Vec<u16> = (0..40u16).map(|i| i * 5 % 256).collect();
+        let fc0_c: Vec<i8> = (0..(L1 / 4) * 128).map(|_| (lcg(&mut seed) % 256) as i8).collect();
+        let fc0_out: [i32; 32] =
+            std::array::from_fn(|_| ((lcg(&mut seed) % 40000) as i32) - 20000);
+        let fc1_w: Vec<i8> = (0..32 * 64).map(|_| (lcg(&mut seed) % 256) as i8).collect();
+        let fc1_b: [i32; 32] =
+            std::array::from_fn(|_| ((lcg(&mut seed) % 2000) as i32) - 1000);
+        let fc2_w: Vec<i8> = (0..128).map(|_| (lcg(&mut seed) % 256) as i8).collect();
+        let fc2_b = 321i32;
+        let dot_in: Vec<u8> = (0..L1).map(|_| (lcg(&mut seed) % 128) as u8).collect();
+        let dot_row: Vec<i8> = (0..L1).map(|_| (lcg(&mut seed) % 256) as i8).collect();
+
+        let backends = supported_backends();
+        for b in backends {
+            set_backend(b);
+            // row add/sub
+            let mut a = [0i16; L1];
+            let mut c = [0i16; L1];
+            a.copy_from_slice(&base);
+            c.copy_from_slice(&base);
+            add_i8_row(&mut a, &row1);
+            add_i8_row_scalar(&mut c, &row1);
+            assert_eq!(a, c, "add_i8_row backend {:?}", b);
+            sub_i8_row(&mut a, &row2);
+            sub_i8_row_scalar(&mut c, &row2);
+            assert_eq!(a, c, "sub_i8_row backend {:?}", b);
+            // transform
+            for perspective in 0..2 {
+                let mut o1 = [0u8; L1];
+                let mut o2 = [0u8; L1];
+                transform_perspective(&a, &mut o1, perspective);
+                transform_perspective_scalar(&a, &mut o2, perspective * (L1 / 2));
+                assert_eq!(o1, o2, "transform backend {:?}", b);
+                let mut n1 = [0u16; L1];
+                let mut n1l = 0usize;
+                let mut n2 = [0u16; L1];
+                let mut n2l = 0usize;
+                transform_perspective_nnz(&a, &mut o1, perspective, &mut n1, &mut n1l);
+                // scalar nnz
+                let off = perspective * (L1 / 2);
+                for j in 0..L1 / 2 {
+                    let s0 = (a[j] as i32).clamp(0, 255);
+                    let s1 = (a[j + L1 / 2] as i32).clamp(0, 255);
+                    let v = ((s0 * s1) / 512) as u8;
+                    o2[off + j] = v;
+                    if v != 0 && n2l < L1 {
+                        n2[n2l] = (off + j) as u16;
+                        n2l += 1;
+                    }
+                }
+                assert_eq!(o1, o2, "nnz out backend {:?}", b);
+                assert_eq!(&n1[..n1l], &n2[..n2l], "nnz indices backend {:?}", b);
+            }
+            // dot
+            for len in [64usize, 128, 1024] {
+                assert_eq!(
+                    dot_u8_i8(&dot_in[..len], &dot_row[..len], len),
+                    dot_u8_i8_scalar(&dot_in[..len], &dot_row[..len], len),
+                    "dot backend {:?} len {}", b, len
+                );
+            }
+            // tiled rows
+            let adds = [row1.as_ptr(), row2.as_ptr()];
+            let subs = [row1.as_ptr()];
+            let mut out1 = [0i16; L1];
+            let mut out2 = [0i16; L1];
+            apply_rows_tiled(&base.clone().try_into().unwrap(), &mut out1, &adds, &subs);
+            out2.copy_from_slice(&base);
+            for &r in &adds {
+                for i in 0..L1 {
+                    out2[i] = out2[i].wrapping_add(unsafe { *r.add(i) } as i16);
+                }
+            }
+            for &r in &subs {
+                for i in 0..L1 {
+                    out2[i] = out2[i].wrapping_sub(unsafe { *r.add(i) } as i16);
+                }
+            }
+            assert_eq!(out1, out2, "apply_rows_tiled backend {:?}", b);
+            let mut p1 = psqt_base;
+            let mut p2 = psqt_base;
+            let padds = [prow1.as_ptr()];
+            let psubs = [prow2.as_ptr()];
+            apply_psqt_tiled(&psqt_base, &mut p1, &padds, &psubs);
+            for &r in &padds {
+                for i in 0..16 {
+                    p2[i] = p2[i].wrapping_add(unsafe { *r.add(i) });
+                }
+            }
+            for &r in &psubs {
+                for i in 0..16 {
+                    p2[i] = p2[i].wrapping_sub(unsafe { *r.add(i) });
+                }
+            }
+            assert_eq!(p1, p2, "apply_psqt_tiled backend {:?}", b);
+            let mut r1 = base.clone().try_into().unwrap();
+            add_rows_inplace(&mut r1, &adds);
+            let mut r2: [i16; L1] = base.clone().try_into().unwrap();
+            for &r in &adds {
+                for i in 0..L1 {
+                    r2[i] = r2[i].wrapping_add(unsafe { *r.add(i) } as i16);
+                }
+            }
+            assert_eq!(r1, r2, "add_rows_inplace backend {:?}", b);
+            let mut q1 = psqt_base;
+            add_psqt_inplace(&mut q1, &padds);
+            let mut q2 = psqt_base;
+            for &r in &padds {
+                for i in 0..16 {
+                    q2[i] = q2[i].wrapping_add(unsafe { *r.add(i) });
+                }
+            }
+            assert_eq!(q1, q2, "add_psqt_inplace backend {:?}", b);
+            let mut d1: [i16; L1] = base.clone().try_into().unwrap();
+            apply_rows_delta_inplace(&mut d1, &adds, &subs);
+            assert_eq!(d1, out2, "apply_rows_delta_inplace backend {:?}", b);
+            let mut acc1 = base.clone().try_into().unwrap();
+            let acc2: [i16; L1] = base.clone().try_into().unwrap();
+            add_acc_into(&mut acc1, &acc2);
+            for i in 0..L1 {
+                assert_eq!(acc1[i], base[i].wrapping_add(base[i]), "add_acc backend {:?}", b);
+            }
+            let mut pp1 = psqt_base;
+            let pp2 = psqt_base;
+            add_psqt_into(&mut pp1, &pp2);
+            for i in 0..16 {
+                assert_eq!(pp1[i], psqt_base[i].wrapping_add(psqt_base[i]));
+            }
+            // fc0 sparse
+            let mut f1 = [0i32; 32];
+            let mut f2 = [0i32; 32];
+            fc0_chunks_avx2(&fc0_c, &transformed_arr, &chunks, &mut f1);
+            for &c in &chunks {
+                let ci = c as usize;
+                let base_off = ci * 128;
+                let t = &transformed_arr[ci * 4..ci * 4 + 4];
+                for j in 0..32 {
+                    let w = &fc0_c[base_off + j * 4..base_off + j * 4 + 4];
+                    f2[j] = f2[j].wrapping_add(
+                        (t[0] as i32) * (w[0] as i32)
+                            + (t[1] as i32) * (w[1] as i32)
+                            + (t[2] as i32) * (w[2] as i32)
+                            + (t[3] as i32) * (w[3] as i32),
+                    );
+                }
+            }
+            assert_eq!(f1, f2, "fc0 chunks backend {:?}", b);
+            // fc1/fc2
+            assert_eq!(
+                propagate_fc1_fc2(&fc0_out, &fc1_w, &fc1_b, &fc2_w, fc2_b),
+                propagate_fc1_fc2_scalar(&fc0_out, &fc1_w, &fc1_b, &fc2_w, fc2_b),
+                "fc1/fc2 backend {:?}",
+                b
+            );
+        }
+        // Restore fastest hardware-priority selection.
+        set_backend(supported_backends().into_iter().last().unwrap_or(Backend::Scalar));
     }
 
     #[test]

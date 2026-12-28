@@ -474,12 +474,9 @@ impl LegacyStack {
     /// First affine layer using only the non-zero input entries.
     fn fc0_sparse(&self, transformed: &[u8; L1], chunks: &[u16]) -> [i32; L2] {
         let mut out = self.fc0_bias;
-        #[cfg(target_arch = "x86_64")]
-        {
-            if simd::avx2_available() && !chunks.is_empty() {
-                simd::fc0_chunks_avx2(&self.fc0_c, transformed, chunks, &mut out);
-                return out;
-            }
+        if !chunks.is_empty() {
+            simd::fc0_chunks_avx2(&self.fc0_c, transformed, chunks, &mut out);
+            return out;
         }
         for &c in chunks {
             let ci = c as usize;
@@ -521,22 +518,7 @@ impl LegacyStack {
     }
 
     fn propagate_from_fc0(&self, fc0_out: &[i32; L2]) -> (i32, i32) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if simd::avxvnni_available() {
-                let fwd = unsafe {
-                    simd::propagate_fc1_fc2_vnni(
-                        fc0_out,
-                        &self.fc1_weights,
-                        &self.fc1_bias,
-                        &self.fc2_weights,
-                        self.fc2_bias,
-                    )
-                };
-                return (scale_output(fwd), 0);
-            }
-        }
-        let fwd = simd::propagate_fc1_fc2_scalar(
+        let fwd = simd::propagate_fc1_fc2(
             fc0_out,
             &self.fc1_weights,
             &self.fc1_bias,
@@ -1002,15 +984,28 @@ pub fn evaluate_state_parts(net: &LegacyNetwork, state: &AccState, pos: &Positio
     let psqt = (state.psqt[stm][bucket] - state.psqt[opp][bucket]) / 2;
     #[cfg(target_arch = "x86_64")]
     {
-        if simd::avxvnni_available() {
-            let positional =
-                unsafe { evaluate_state_fused_vnni(net, state, bucket, stm, opp) };
-            return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
-        }
-        if simd::avx2_available() {
-            let positional =
-                unsafe { evaluate_state_fused_avx2(net, state, bucket, stm, opp) };
-            return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
+        match simd::backend() {
+            simd::Backend::Avx512Vnni => {
+                let positional =
+                    unsafe { evaluate_state_fused_avx512_vnni(net, state, bucket, stm, opp) };
+                return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
+            }
+            simd::Backend::Avx512 => {
+                let positional =
+                    unsafe { evaluate_state_fused_avx512(net, state, bucket, stm, opp) };
+                return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
+            }
+            simd::Backend::AvxVnni => {
+                let positional =
+                    unsafe { evaluate_state_fused_vnni(net, state, bucket, stm, opp) };
+                return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
+            }
+            simd::Backend::Avx2 => {
+                let positional =
+                    unsafe { evaluate_state_fused_avx2(net, state, bucket, stm, opp) };
+                return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
+            }
+            simd::Backend::Scalar => {}
         }
     }
     let mut transformed = [0u8; L1];
@@ -1149,6 +1144,135 @@ unsafe fn evaluate_state_fused_avx2(
         }
     }
     finish_fc0(stack, a0, a1, a2, a3)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn evaluate_state_fused_avx512_vnni(
+    net: &LegacyNetwork,
+    state: &AccState,
+    bucket: usize,
+    stm: usize,
+    opp: usize,
+) -> i32 {
+    use std::arch::x86_64::*;
+    let stack = &net.stacks[bucket];
+    let fc0_c = stack.fc0_c.as_ptr();
+    let zero = _mm512_setzero_si512();
+    let maxv = _mm512_set1_epi16(255);
+    let mut a0 = _mm512_setzero_si512();
+    let mut a1 = _mm512_setzero_si512();
+    let mut blk = [0u8; 32];
+    let z8 = _mm256_setzero_si256();
+
+    for (persp_idx, acc_src) in [(0usize, &state.acc[stm]), (1usize, &state.acc[opp])] {
+        let offset = 512 * persp_idx;
+        let mut j = 0usize;
+        while j < 512 {
+            let x = _mm512_loadu_si512(acc_src.as_ptr().add(j) as *const __m512i);
+            let y = _mm512_loadu_si512(acc_src.as_ptr().add(j + 512) as *const __m512i);
+            let x = _mm512_min_epi16(_mm512_max_epi16(x, zero), maxv);
+            let y = _mm512_min_epi16(_mm512_max_epi16(y, zero), maxv);
+            let q = _mm512_srli_epi16(_mm512_mullo_epi16(x, y), 9);
+            let ordered = _mm512_cvtepi16_epi8(q);
+            let z = _mm256_movemask_epi8(_mm256_cmpeq_epi8(ordered, z8)) as u32;
+            let nz = !z;
+            let mut cmask = (nz | (nz >> 1) | (nz >> 2) | (nz >> 3)) & 0x1111_1111;
+            if cmask != 0 {
+                _mm256_storeu_si256(blk.as_mut_ptr() as *mut __m256i, ordered);
+                let base_chunk = (offset + j) / 4;
+                while cmask != 0 {
+                    let b = cmask.trailing_zeros() as usize;
+                    cmask &= cmask - 1;
+                    let x = u32::from_le_bytes([blk[b], blk[b + 1], blk[b + 2], blk[b + 3]]) as i32;
+                    let xv = _mm512_set1_epi32(x);
+                    let w = fc0_c.add((base_chunk + (b >> 2)) * 128);
+                    a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_loadu_si512(w as *const __m512i));
+                    a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_loadu_si512(w.add(64) as *const __m512i));
+                }
+            }
+            j += 32;
+        }
+    }
+    finish_fc0_avx512(stack, a0, a1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+unsafe fn evaluate_state_fused_avx512(
+    net: &LegacyNetwork,
+    state: &AccState,
+    bucket: usize,
+    stm: usize,
+    opp: usize,
+) -> i32 {
+    use std::arch::x86_64::*;
+    let stack = &net.stacks[bucket];
+    let fc0_c = stack.fc0_c.as_ptr();
+    let zero = _mm512_setzero_si512();
+    let maxv = _mm512_set1_epi16(255);
+    let ones = _mm512_set1_epi16(1);
+    let mut a0 = _mm512_setzero_si512();
+    let mut a1 = _mm512_setzero_si512();
+    let mut blk = [0u8; 32];
+    let z8 = _mm256_setzero_si256();
+
+    for (persp_idx, acc_src) in [(0usize, &state.acc[stm]), (1usize, &state.acc[opp])] {
+        let offset = 512 * persp_idx;
+        let mut j = 0usize;
+        while j < 512 {
+            let x = _mm512_loadu_si512(acc_src.as_ptr().add(j) as *const __m512i);
+            let y = _mm512_loadu_si512(acc_src.as_ptr().add(j + 512) as *const __m512i);
+            let x = _mm512_min_epi16(_mm512_max_epi16(x, zero), maxv);
+            let y = _mm512_min_epi16(_mm512_max_epi16(y, zero), maxv);
+            let q = _mm512_srli_epi16(_mm512_mullo_epi16(x, y), 9);
+            let ordered = _mm512_cvtepi16_epi8(q);
+            let z = _mm256_movemask_epi8(_mm256_cmpeq_epi8(ordered, z8)) as u32;
+            let nz = !z;
+            let mut cmask = (nz | (nz >> 1) | (nz >> 2) | (nz >> 3)) & 0x1111_1111;
+            if cmask != 0 {
+                _mm256_storeu_si256(blk.as_mut_ptr() as *mut __m256i, ordered);
+                let base_chunk = (offset + j) / 4;
+                while cmask != 0 {
+                    let b = cmask.trailing_zeros() as usize;
+                    cmask &= cmask - 1;
+                    let x = u32::from_le_bytes([blk[b], blk[b + 1], blk[b + 2], blk[b + 3]]) as i32;
+                    let xv = _mm512_set1_epi32(x);
+                    let w = fc0_c.add((base_chunk + (b >> 2)) * 128);
+                    let w0 = _mm512_loadu_si512(w as *const __m512i);
+                    let w1 = _mm512_loadu_si512(w.add(64) as *const __m512i);
+                    a0 = _mm512_add_epi32(
+                        a0,
+                        _mm512_madd_epi16(_mm512_maddubs_epi16(xv, w0), ones),
+                    );
+                    a1 = _mm512_add_epi32(
+                        a1,
+                        _mm512_madd_epi16(_mm512_maddubs_epi16(xv, w1), ones),
+                    );
+                }
+            }
+            j += 32;
+        }
+    }
+    finish_fc0_avx512(stack, a0, a1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn finish_fc0_avx512(
+    stack: &LegacyStack,
+    a0: std::arch::x86_64::__m512i,
+    a1: std::arch::x86_64::__m512i,
+) -> i32 {
+    use std::arch::x86_64::*;
+    let mut fc0_out = [0i32; L2];
+    _mm512_storeu_si512(fc0_out.as_mut_ptr() as *mut __m512i, a0);
+    _mm512_storeu_si512(fc0_out.as_mut_ptr().add(16) as *mut __m512i, a1);
+    for j in 0..L2 {
+        fc0_out[j] = fc0_out[j].wrapping_add(stack.fc0_bias[j]);
+    }
+    let (positional, _) = stack.propagate_from_fc0(&fc0_out);
+    positional
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -134,6 +134,10 @@ impl UciEngine {
         };
         match Network::load_file(&path) {
             Ok(net) => {
+                println!(
+                    "info string SIMD backend: {}",
+                    crate::eval::nnue::simd::selected_backend_name()
+                );
                 self.network = Some(Arc::new(net));
                 self.net_error = None;
                 self.opts.eval_file = name.to_string();
