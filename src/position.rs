@@ -22,6 +22,7 @@ pub struct StateInfo {
     pub major_material: [Value; 2],
     pub check10: [i32; 2],
     pub rule60: i32,
+    pub plies_from_null: i32,
     pub rep_window: i32,
 
     // Recalculated on move
@@ -41,6 +42,7 @@ impl Default for StateInfo {
             major_material: [0; 2],
             check10: [0; 2],
             rule60: 0,
+            plies_from_null: 0,
             rep_window: 0,
             key: 0,
             checkers_bb: 0,
@@ -248,24 +250,24 @@ impl Position {
         let limit = 14 - (AFTER_MOVE as i32);
         let mut key = k;
         if st.rule60 >= limit {
-            key ^= make_key(((st.rule60 - limit) / 8) as u64) << 1;
+            key ^= make_key(((st.rule60 - limit) / 8) as u64);
         }
         if self.filter[(k & (FILTER_SIZE as u64 - 1)) as usize] != 0 {
-            key ^= make_key(14) << 1;
+            key ^= make_key(14);
         }
         key
     }
     #[inline(always)]
     pub fn pawn_key(&self) -> Key {
-        self.st().pawn_key ^ (self.side_to_move as u64)
+        self.st().pawn_key
     }
     #[inline(always)]
     pub fn minor_piece_key(&self) -> Key {
-        self.st().minor_piece_key ^ (self.side_to_move as u64)
+        self.st().minor_piece_key
     }
     #[inline(always)]
     pub fn non_pawn_key(&self, c: Color) -> Key {
-        self.st().non_pawn_key[c.index()] ^ (self.side_to_move as u64)
+        self.st().non_pawn_key[c.index()]
     }
     #[inline(always)]
     pub fn empty(&self, s: usize) -> bool {
@@ -562,8 +564,11 @@ impl Position {
     // ---------- state setup ----------
 
     fn set_state(&mut self) {
-        let mut key = self.side_to_move as u64;
-        let mut pawn_key = 0u64;
+        let mut key = 0u64;
+        if self.side_to_move == Color::Black {
+            key ^= zobrist::side();
+        }
+        let mut pawn_key = zobrist::no_pawns();
         let mut minor_piece_key = 0u64;
         let mut non_pawn_key = [0u64; 2];
         let mut major_material = [0i32; 2];
@@ -594,6 +599,7 @@ impl Position {
         let placement = self.board_pack;
 
         let st = &mut self.state_infos[self.state_idx];
+        st.plies_from_null = 0;
         st.key = key;
         st.pawn_key = pawn_key;
         st.minor_piece_key = minor_piece_key;
@@ -1129,6 +1135,7 @@ impl Position {
             major_material: prev.major_material,
             check10: prev.check10,
             rule60: prev.rule60,
+            plies_from_null: prev.plies_from_null + 1,
             rep_window: prev.rep_window,
             ..StateInfo::default()
         };
@@ -1284,6 +1291,7 @@ impl Position {
             major_material: prev.major_material,
             check10: prev.check10,
             rule60: prev.rule60,
+            plies_from_null: 0,
             rep_window: 0,
             key: prev.key ^ zobrist::side(),
             checkers_bb: prev.checkers_bb,
@@ -1323,11 +1331,11 @@ impl Position {
             return false;
         }
         let to_pc = self.board[to];
-        let mut swap = if to_pc != NO_PIECE {
+        let mut swap = (if to_pc != NO_PIECE {
             PIECE_VALUE[to_pc as usize]
         } else {
             0
-        } - threshold;
+        }) - threshold;
         if swap < 0 {
             return false;
         }
@@ -1339,25 +1347,13 @@ impl Position {
         let mut occupied = self.pieces() ^ square_bb(from) ^ square_bb(to);
         let mut stm = self.side_to_move;
         let mut attackers = self.attackers_to(to, occupied);
-
-        // Flying general.
         let king_attacks = attackers & self.pieces_type(KING) != 0;
         if king_attacks {
             attackers |= rook_attacks(to, occupied) & self.pieces_type(KING);
         }
         let mut non_cannons = attackers & !self.pieces_type(CANNON);
         let mut cannons = attackers & self.pieces_type(CANNON);
-        let mut res = 1;
-
-        // If the moved piece uncovers a check or is the screen of a checking
-        // cannon, capturing it is only possible with the king.
-        let them = stm.flip();
-        if ((self.blockers_for_king(them) & square_bb(from)) != 0
-            || (self.check_squares(BISHOP) & square_bb(to)) != 0)
-            && (to_pc != NO_PIECE || !aligned(from, to, self.king_square(them)))
-        {
-            attackers &= self.pieces_color(stm) | self.pieces_type(KING);
-        }
+        let mut res = 1i32;
 
         loop {
             stm = stm.flip();
@@ -1372,7 +1368,6 @@ impl Position {
                     break;
                 }
             }
-
             res ^= 1;
 
             let pawns = stm_attackers & self.pieces_type(PAWN);
@@ -1452,17 +1447,11 @@ impl Position {
                 continue;
             }
             // King capture.
-            occupied ^= stm_attackers;
-            non_cannons |=
-                rook_attacks(to, occupied) & (self.pieces_type(KING) | self.pieces_type(ROOK));
-            cannons = cannon_attacks(to, occupied) & self.pieces_type(CANNON);
-            attackers = (non_cannons | cannons) & occupied;
-            let out = if (attackers & !self.pieces_color(stm)) != 0 {
-                res ^ 1
+            return if (attackers & !self.pieces_color(stm)) != 0 {
+                res ^ 1 != 0
             } else {
-                res
+                res != 0
             };
-            return out != 0;
         }
 
         res != 0
@@ -1687,9 +1676,13 @@ impl Position {
         let cur_checkers = cur.checkers_bb;
         let cur_place = cur.piece_placement;
         let key_idx = (cur_key & (FILTER_SIZE as u64 - 1)) as usize;
+        let end = (cur_rule60
+            + (cur.check10[Color::White.index()] - 10).max(0)
+            + (cur.check10[Color::Black.index()] - 10).max(0))
+        .min(cur.plies_from_null);
 
-        if cur_rep >= 4 && self.filter[key_idx] >= 1 {
-            if self.check_repetition(base, ply, result) {
+        if end >= 4 && self.filter[key_idx] >= 1 {
+            if self.check_repetition(base, ply, end, result) {
                 return true;
             }
         }
@@ -1774,11 +1767,10 @@ impl Position {
         false
     }
 
-    fn check_repetition(&mut self, base: usize, ply: i32, result: &mut Value) -> bool {
+    fn check_repetition(&mut self, base: usize, ply: i32, end: i32, result: &mut Value) -> bool {
         let cur = self.state_infos[base];
         let cur_key = cur.key;
         let cur_place = cur.piece_placement;
-        let cur_rep = cur.rep_window;
         let cur_rule60 = cur.rule60;
         let key_idx = (cur_key & (FILTER_SIZE as u64 - 1)) as usize;
 
@@ -1790,7 +1782,7 @@ impl Position {
         let mut check_us = p1.checkers_bb != 0 && p3.checkers_bb != 0;
 
         let mut i = 4;
-        while i <= cur_rep && i <= MAX_HIST as i32 {
+        while i <= end && i <= MAX_HIST as i32 {
             let stp = state_prev(&self.state_infos, base, i);
             check_them = check_them && stp.checkers_bb != 0;
 
@@ -1843,7 +1835,7 @@ impl Position {
                 }
             }
 
-            if i + 1 <= cur_rep {
+            if i + 1 <= end {
                 let pnext = state_prev(&self.state_infos, base, i + 1);
                 check_us = check_us && pnext.checkers_bb != 0;
             }

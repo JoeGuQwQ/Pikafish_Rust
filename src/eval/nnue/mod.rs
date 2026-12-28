@@ -224,6 +224,21 @@ impl Network {
         }
     }
 
+    /// Returns `(psqt, positional, raw)` where the first two components are
+    /// divided by `OutputScale` and `raw = psqt + positional`.
+    pub fn evaluate_state_parts(
+        &self,
+        state: &legacy::AccState,
+        pos: &Position,
+    ) -> (Value, Value, Value) {
+        match &self.kind {
+            NetworkKind::Legacy(net) => {
+                let (p, q) = legacy::evaluate_state_parts(net, state, pos);
+                (p, q, p + q)
+            }
+        }
+    }
+
     pub fn evaluate_debug(
         &self,
         pos: &Position,

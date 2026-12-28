@@ -196,7 +196,7 @@ fn build_attacks() -> Attacks {
                 continue;
             }
             king_u |= square_bb(tu);
-            if square_bb(tu) & PALACE != 0 {
+            if square_bb(s) & PALACE != 0 && square_bb(tu) & PALACE != 0 {
                 king_c |= square_bb(tu);
             }
         }
@@ -215,7 +215,7 @@ fn build_attacks() -> Attacks {
                 continue;
             }
             adv_u |= square_bb(tu);
-            if square_bb(tu) & PALACE != 0 {
+            if square_bb(s) & PALACE != 0 && square_bb(tu) & PALACE != 0 {
                 adv_c |= square_bb(tu);
             }
         }

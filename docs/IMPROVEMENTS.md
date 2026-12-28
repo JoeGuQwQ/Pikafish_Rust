@@ -149,3 +149,31 @@
 | AVX2 + 增量累加器（首版） | 约 290–330k NPS |
 
 > 未设置性能或棋力门槛；以上仅供同机对照。未与官方 C++ 引擎做数值对照（本机无 C++ 工具链，官方 release 权重下载超时），NNUE 数值一致性通过与独立 Python 参考实现比对验证。
+
+## 4.4 对齐官方仓库（Pikafish-2026-09-06 / b562d6ae 时代代码）
+
+按用户要求，搜索/评估/棋规/置换表等核心逻辑改为逐项对照官方仓库 `https://github.com/official-pikafish/Pikafish`（以与本机 2026-09-25 官方二进制同期的 `Pikafish-2026-09-06` tag / `b562d6ae` 为准；当前 master 已切换为 K6H4 新架构，本仓库默认权重仍为旧格式 `HalfKAv2_hm + FullThreats`，与官方二进制实际加载的网络布局一致）。
+
+本轮修复的关键差异（均有对照官方源码/二进制的验证）：
+
+- **评估缩放**：改回与官方二进制一致的 `nnueComplexity` 公式（`scale_evaluation(nnue, psqt, positional, optimism, pos)`），`psqt` / `positional` 各自按 `OutputScale` 截断后再参与复杂度与乐观度缩放；393 个随机局面的原始网络输出与官方逐值一致。
+- **`is_win` / `is_loss` 语义**：按官方定义（`is_loss(v) = v <= VALUE_MATED_IN_MAX_PLY`，`is_win(v) = v >= VALUE_MATE_IN_MAX_PLY`），修正 `-VALUE_INFINITE` 下的剪枝/静态评估错误（此前 qsearch 被将军时会把所有应将着法剪掉）。
+- **静态交换评估（SEE）**：替换为官方 `see_ge` 的精确实现；新增 `tests/see_check.rs` 与暴力递归 SEE 对照（11,662 个用例含静着，全部一致）。
+- **攻击表**：修正帅/仕伪攻击表未限制“起点必须在九宫”的问题（此前 `attackers_to`/SEE 会在九宫外格子误判帅/仕攻击）；新增 `tests/state_consistency.rs` 验证增量状态与 FEN 重建一致。
+- **Zobrist / key**：改为官方 PRNG(1070372) 原始键（不再左移、side/noPawns 用独立随机键），`adjust_key60` 去掉错误的 `<< 1`，`pawn_key`/`minor_piece_key`/`non_pawn_key` 不再混入行棋方；与官方 `d` 命令输出的 Key 完全一致。
+- **置换表**：重写为官方布局（32 字节簇 = 3 个 10 字节表项，`key16` 取 key 低 16 位，`mul_hi64(key, clusterCount)` 索引，`depth8` 偏置 `DEPTH_NONE`，官方替换策略与二级老化、`penalize`、`hashfull`）。
+- **搜索**：按官方 2026-09-06 语义重写为统一的 `search`（Root/PV/NonPV 同循环），补齐：`seekMate` 条件、无将军延伸、NMP 不再限制 `R < depth`、修正 `priorNMPFailHigh` 移除、ProbCut 存值/返回值、小 ProbCut、奇异延伸与 multicut/负延伸、LMR 系数与 `d` 公式、TT cutoff 分支（含图历史检查与 penalize）、razoring/futility 系数、根节点统计（effort/averageScore/meanSquaredScore/inexact 标记/失败恢复）、`update_all_stats`/失败低着法奖励、续延修正历史哨兵项等。
+- **着法生成/排序**：着法生成顺序改为官方顺序（兵、象、仕、马、炮、车、帅）；实现专用应将着法生成；MovePicker 排序规则逐项对齐（吃子 SEE 好坏分组、安静着 `-3330*depth` / `-14000` 阈值与稳定排序、应将着评分、威胁-较小棋子项、将军奖励 SEE）。
+- **历史/规则**：续延历史恢复 `[inCheck][capture]` 四张表；`pawn` 历史基址 8192、修正历史 65536、续延修正历史 16×90×16×90；补回续延修正历史的哨兵 `[NO_PIECE][0]` 读写；`rule_judge` 使用 `end = min(rule60 + 额外将军, pliesFromNull)` 并跟踪 `plies_from_null`。
+
+**当前同机对照（起始局面，`go depth 11`，ScoreType Raw）**：
+
+| 引擎 | 深度 11 节点 | 时间 | NPS | bestmove / score |
+| --- | --- | --- | --- | --- |
+| 本实现（本轮） | 17,760 | ~34–35 ms | ~0.50–0.52M | `b2a2` / 73 |
+| 官方 Pikafish 2026-09-25 | 17,853 | ~16 ms | ~1.1M | `h2e2` / 123 |
+
+- 深度 1–3 起始局面节点数/分数/PV 与官方完全一致（53 / 108 / 174）；随机局面深度 3 多数完全一致，部分仅差 1 个节点。
+- 深度 4 起仍存在搜索不稳定性差异（官方本身在全根搜索与单根 `searchmoves` 下也会出现不同分数），本轮已修正多处确定性差异，但尚未做到逐节点一致；深度 11 节点数已基本一致（17,760 vs 17,853）。
+- NPS 相比本轮重写前有所下降（更完整的每节点历史/排序/TT/累加器逻辑 + 原子共享历史），后续优化方向：TT probe 打包读取、累加器刷新/增量内核向量化、减少每节点栈数组清零与历史原子访问开销。
+- 注：4.3 节中“官方使用 K6H4 新格式权重”的判断有误；官方 2026-09-25 二进制与本仓库使用的是同一旧格式权重（`HalfKAv2_hm + FullThreats`），差异来自官方仓库后续 master 已迁移到 K6H4。

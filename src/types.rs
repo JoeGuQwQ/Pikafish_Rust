@@ -276,7 +276,7 @@ pub const fn is_win(v: Value) -> bool {
 }
 #[inline(always)]
 pub const fn is_loss(v: Value) -> bool {
-    v != -VALUE_INFINITE && v <= VALUE_MATED_IN_MAX_PLY
+    v <= VALUE_MATED_IN_MAX_PLY
 }
 #[inline(always)]
 pub const fn is_decisive(v: Value) -> bool {

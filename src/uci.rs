@@ -7,11 +7,11 @@ use std::time::Instant;
 
 use crate::bitboard::*;
 use crate::eval::nnue::{Network, DEFAULT_NETWORK_NAME};
-use crate::eval::scale_evaluation;
+use crate::eval::scale_evaluation_parts;
 use crate::movegen::{self, perft};
 use crate::position::Position;
 use crate::search::{
-    spawn_search, to_cp, Limits, ScoreType, SearchOptions, SearchResult, SearchTask,
+    spawn_search, to_cp, Limits, ScoreType, SearchOptions, SearchResult, SearchState, SearchTask,
 };
 use crate::position::{DrawRule, RepetitionRule};
 use crate::tt::TranspositionTable;
@@ -81,6 +81,7 @@ pub struct UciEngine {
     pub current_cmd: String,
     pub last_search_nodes: Option<u64>,
     pub last_result: SearchResult,
+    pub search_state: Option<Box<SearchState>>,
 }
 
 impl Default for UciEngine {
@@ -104,6 +105,7 @@ impl UciEngine {
             current_cmd: String::new(),
             last_search_nodes: None,
             last_result: SearchResult::default(),
+            search_state: Some(SearchState::new()),
         };
         let _ = eng.pos.set(START_FEN);
         let name = eng.opts.eval_file.clone();
@@ -171,6 +173,11 @@ impl UciEngine {
         if let Some(mut task) = self.search.take() {
             if let Some(join) = task.join.take() {
                 let _ = join.join();
+            }
+            if let Ok(mut g) = task.state_out.lock() {
+                if let Some(st) = g.take() {
+                    self.search_state = Some(st);
+                }
             }
             if let Ok(r) = task.result.lock() {
                 self.last_result = *r;
@@ -259,6 +266,9 @@ impl UciEngine {
     }
 
     fn cmd_go(&mut self, args: &[&str]) {
+        if let Some(st) = &mut self.search_state {
+            st.ensure_threads(self.opts.threads);
+        }
         let limits = self.parse_limits(args);
         if limits.perft > 0 {
             self.cmd_perft(limits.perft);
@@ -284,12 +294,17 @@ impl UciEngine {
         self.wait_for_search();
         self.tt.new_search();
         let opts = self.search_options();
+        let state = self
+            .search_state
+            .take()
+            .unwrap_or_else(SearchState::new);
         let task = spawn_search(
             self.tt.clone(),
             self.network.clone().unwrap(),
             self.pos.clone(),
             limits,
             opts,
+            state,
         );
         self.search = Some(task);
     }
@@ -462,7 +477,21 @@ impl UciEngine {
         let mut acc = net.new_accumulator();
         let optimism = 0;
         let (raw, psqt, positional, bucket) = net.evaluate_debug(&self.pos, &mut acc);
-        let scaled = scale_evaluation(raw, optimism, &self.pos);
+        let _ = (psqt, positional);
+        // Recompute via the accumulator path to obtain the same split the
+        // search uses (debug helper returns pre-scaled components).
+        let stm = self.pos.side_to_move.index();
+        let opp = self.pos.side_to_move.flip().index();
+        let _ = (stm, opp);
+        let (p_part, q_part, raw2) = {
+            let mut state = net.new_acc_state();
+            let mut cache = net.new_acc_cache();
+            net.refresh_perspective_cached(&mut state, &self.pos, 0, &mut cache);
+            net.refresh_perspective_cached(&mut state, &self.pos, 1, &mut cache);
+            net.evaluate_state_parts(&state, &self.pos)
+        };
+        let _ = raw2;
+        let scaled = scale_evaluation_parts(raw, p_part, q_part, optimism, &self.pos);
         println!("\nNNUE bucket: {} (psqt {}, positional {})", bucket, psqt, positional);
         println!(
             "NNUE evaluation          {} (side to move, internal units)",
@@ -664,7 +693,11 @@ impl UciEngine {
                 None => return,
             },
             "clear hash" => {
+                self.wait_for_search();
                 self.tt.clear();
+                if let Some(st) = &mut self.search_state {
+                    st.clear();
+                }
             }
             "ponder" => match parse_check(&value) {
                 Some(v) => self.opts.ponder = v,
@@ -858,12 +891,17 @@ impl UciEngine {
                 _ => limits.depth = limit as i32,
             }
             let opts = self.search_options();
+            let state = self
+                .search_state
+                .take()
+                .unwrap_or_else(SearchState::new);
             let task = spawn_search(
                 self.tt.clone(),
                 self.network.clone().unwrap(),
                 self.pos.clone(),
                 limits,
                 opts,
+                state,
             );
             self.search = Some(task);
             self.wait_for_search();
@@ -945,6 +983,9 @@ impl UciEngine {
                 self.wait_for_search();
                 self.tt.clear();
                 self.tt.new_search();
+                if let Some(st) = &mut self.search_state {
+                    st.clear();
+                }
             }
             "isready" => {
                 if !self.has_network() {

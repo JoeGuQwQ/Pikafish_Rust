@@ -5,12 +5,14 @@ use crate::types::*;
 pub struct ZobristKeys {
     pub psq: [[Key; SQUARE_NB]; PIECE_NB],
     pub side: Key,
+    pub no_pawns: Key,
 }
 
 const fn generate_keys() -> ZobristKeys {
     let mut k = ZobristKeys {
         psq: [[0; SQUARE_NB]; PIECE_NB],
         side: 0,
+        no_pawns: 0,
     };
     let mut s: u64 = 1070372;
     // const fn can't call closures, so inline the xorshift step.
@@ -26,13 +28,19 @@ const fn generate_keys() -> ZobristKeys {
             s ^= s >> 12;
             s ^= s << 25;
             s ^= s >> 27;
-            k.psq[pc][sq] = (s.wrapping_mul(2685821657736338717)) << 1;
+            k.psq[pc][sq] = s.wrapping_mul(2685821657736338717);
             sq += 1;
         }
         pi += 1;
     }
-    // Side-to-move key: the reference uses `sideToMove` (0 or 1) as initial key.
-    k.side = 1;
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    k.side = s.wrapping_mul(2685821657736338717);
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    k.no_pawns = s.wrapping_mul(2685821657736338717);
     k
 }
 
@@ -46,6 +54,11 @@ pub fn psq(pc: u8, sq: usize) -> Key {
 #[inline(always)]
 pub fn side() -> Key {
     KEYS.side
+}
+
+#[inline(always)]
+pub fn no_pawns() -> Key {
+    KEYS.no_pawns
 }
 
 #[cfg(test)]

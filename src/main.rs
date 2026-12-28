@@ -29,7 +29,7 @@ fn main() {
         let mut acc = Accumulator::new(&net);
         let mut pos = Position::default();
         pos.set("rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1").unwrap();
-        let mut rng = 0x12345678u64;
+        let mut rng: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0x12345678u64);
         let n: usize = args[1].parse().unwrap_or(40);
         for _ply in 0..n {
             let (raw_v, psqt, positional, bucket) = legacy::evaluate_debug(&net, &mut acc, &pos);

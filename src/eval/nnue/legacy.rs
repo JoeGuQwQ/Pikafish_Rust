@@ -985,7 +985,17 @@ pub fn refresh_perspective_cached(
 }
 
 /// Evaluates a previously computed accumulator state on `pos`.
+/// Returns the raw NNUE value (psqt + positional, each divided by `OutputScale`).
 pub fn evaluate_state(net: &LegacyNetwork, state: &AccState, pos: &Position) -> i32 {
+    let (psqt, positional) = evaluate_state_parts(net, state, pos);
+    psqt + positional
+}
+
+/// Evaluates a previously computed accumulator state on `pos`.
+/// Returns the material (psqt) and positional contributions, each already
+/// divided by `OutputScale` (truncating), matching the reference
+/// `Network::evaluate` output.
+pub fn evaluate_state_parts(net: &LegacyNetwork, state: &AccState, pos: &Position) -> (i32, i32) {
     let stm = pos.side_to_move.index();
     let opp = pos.side_to_move.flip().index();
     let bucket = layer_stack_bucket(pos);
@@ -995,19 +1005,19 @@ pub fn evaluate_state(net: &LegacyNetwork, state: &AccState, pos: &Position) -> 
         if simd::avxvnni_available() {
             let positional =
                 unsafe { evaluate_state_fused_vnni(net, state, bucket, stm, opp) };
-            return psqt / OUTPUT_SCALE + positional / OUTPUT_SCALE;
+            return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
         }
         if simd::avx2_available() {
             let positional =
                 unsafe { evaluate_state_fused_avx2(net, state, bucket, stm, opp) };
-            return psqt / OUTPUT_SCALE + positional / OUTPUT_SCALE;
+            return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
         }
     }
     let mut transformed = [0u8; L1];
     simd::transform_perspective(&state.acc[stm], &mut transformed, 0);
     simd::transform_perspective(&state.acc[opp], &mut transformed, 1);
     let (positional, _) = net.stacks[bucket].propagate(&transformed);
-    psqt / OUTPUT_SCALE + positional / OUTPUT_SCALE
+    (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE)
 }
 
 /// Fused feature-transform + sparse fc_0 kernel (AVX-VNNI variant).
