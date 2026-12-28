@@ -518,6 +518,10 @@ impl UciEngine {
 
     fn cmd_compiler(&self) {
         println!(
+            "Compilation architecture   : {}",
+            crate::eval::nnue::simd::selected_backend_name()
+        );
+        println!(
             "rustc {} (codegen units: 1, lto: thin, target: {})",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::ARCH

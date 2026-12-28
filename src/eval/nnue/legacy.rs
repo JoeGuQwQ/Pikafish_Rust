@@ -985,7 +985,7 @@ pub fn evaluate_state_parts(net: &LegacyNetwork, state: &AccState, pos: &Positio
     #[cfg(target_arch = "x86_64")]
     {
         match simd::backend() {
-            simd::Backend::Avx512Vnni => {
+            simd::Backend::Vnni512 | simd::Backend::Avx512Icl => {
                 let positional =
                     unsafe { evaluate_state_fused_avx512_vnni(net, state, bucket, stm, opp) };
                 return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
@@ -1000,12 +1000,34 @@ pub fn evaluate_state_parts(net: &LegacyNetwork, state: &AccState, pos: &Positio
                     unsafe { evaluate_state_fused_vnni(net, state, bucket, stm, opp) };
                 return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
             }
-            simd::Backend::Avx2 => {
+            simd::Backend::Avx2 | simd::Backend::Bmi2 => {
                 let positional =
                     unsafe { evaluate_state_fused_avx2(net, state, bucket, stm, opp) };
                 return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
             }
+            simd::Backend::Sse41Popcnt => {
+                let positional =
+                    unsafe { evaluate_state_fused_sse41(net, state, bucket, stm, opp) };
+                return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
+            }
             simd::Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match simd::backend() {
+            simd::Backend::ArmV8 => {
+                let positional =
+                    unsafe { evaluate_state_fused_neon(net, state, bucket, stm, opp) };
+                return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
+            }
+            simd::Backend::ArmV8DotProd => {
+                let positional =
+                    unsafe { evaluate_state_fused_neon_dot(net, state, bucket, stm, opp) };
+                return (psqt / OUTPUT_SCALE, positional / OUTPUT_SCALE);
+            }
+            _ => {}
         }
     }
     let mut transformed = [0u8; L1];
@@ -1297,6 +1319,210 @@ unsafe fn finish_fc0(
     positional
 }
 
+/// Fused feature-transform + sparse fc_0 kernel (SSE4.1 / SSSE3).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn evaluate_state_fused_sse41(
+    net: &LegacyNetwork,
+    state: &AccState,
+    bucket: usize,
+    stm: usize,
+    opp: usize,
+) -> i32 {
+    use std::arch::x86_64::*;
+    let stack = &net.stacks[bucket];
+    let fc0_c = stack.fc0_c.as_ptr();
+    let zero = _mm_setzero_si128();
+    let maxv = _mm_set1_epi16(255);
+    let ones = _mm_set1_epi16(1);
+    let mut a = [_mm_setzero_si128(); 8];
+    let mut blk = [0u8; 16];
+
+    for (persp_idx, acc_src) in [(0usize, &state.acc[stm]), (1usize, &state.acc[opp])] {
+        let offset = 512 * persp_idx;
+        let mut j = 0usize;
+        while j < 512 {
+            let x0 = _mm_loadu_si128(acc_src.as_ptr().add(j) as *const __m128i);
+            let y0 = _mm_loadu_si128(acc_src.as_ptr().add(j + 512) as *const __m128i);
+            let x1 = _mm_loadu_si128(acc_src.as_ptr().add(j + 8) as *const __m128i);
+            let y1 = _mm_loadu_si128(acc_src.as_ptr().add(j + 8 + 512) as *const __m128i);
+            let x0 = _mm_min_epi16(_mm_max_epi16(x0, zero), maxv);
+            let y0 = _mm_min_epi16(_mm_max_epi16(y0, zero), maxv);
+            let x1 = _mm_min_epi16(_mm_max_epi16(x1, zero), maxv);
+            let y1 = _mm_min_epi16(_mm_max_epi16(y1, zero), maxv);
+            let q0 = _mm_srli_epi16::<9>(_mm_mullo_epi16(x0, y0));
+            let q1 = _mm_srli_epi16::<9>(_mm_mullo_epi16(x1, y1));
+            let packed = _mm_packus_epi16(q0, q1);
+            let z = _mm_movemask_epi8(_mm_cmpeq_epi8(packed, zero)) as u32;
+            let nz = !z & 0xFFFF;
+            let mut cmask = (nz | (nz >> 1) | (nz >> 2) | (nz >> 3)) & 0x1111;
+            if cmask != 0 {
+                _mm_storeu_si128(blk.as_mut_ptr() as *mut __m128i, packed);
+                let base_chunk = (offset + j) / 4;
+                while cmask != 0 {
+                    let b = cmask.trailing_zeros() as usize;
+                    cmask &= cmask - 1;
+                    let x = u32::from_le_bytes([blk[b], blk[b + 1], blk[b + 2], blk[b + 3]]) as i32;
+                    let xv = _mm_set1_epi32(x);
+                    let w = fc0_c.add((base_chunk + (b >> 2)) * 128);
+                    for g in 0..8 {
+                        let wv = _mm_loadu_si128(w.add(g * 16) as *const __m128i);
+                        let p = _mm_maddubs_epi16(xv, wv);
+                        a[g] = _mm_add_epi32(a[g], _mm_madd_epi16(p, ones));
+                    }
+                }
+            }
+            j += 16;
+        }
+    }
+    finish_fc0_sse(stack, a)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn finish_fc0_sse(stack: &LegacyStack, a: [std::arch::x86_64::__m128i; 8]) -> i32 {
+    use std::arch::x86_64::*;
+    let mut fc0_out = [0i32; L2];
+    for g in 0..8 {
+        _mm_storeu_si128(fc0_out.as_mut_ptr().add(g * 4) as *mut __m128i, a[g]);
+    }
+    for j in 0..L2 {
+        fc0_out[j] = fc0_out[j].wrapping_add(stack.fc0_bias[j]);
+    }
+    let (positional, _) = stack.propagate_from_fc0(&fc0_out);
+    positional
+}
+
+/// Fused feature-transform + sparse fc_0 kernel (ARMv8 NEON).
+#[cfg(target_arch = "aarch64")]
+unsafe fn evaluate_state_fused_neon(
+    net: &LegacyNetwork,
+    state: &AccState,
+    bucket: usize,
+    stm: usize,
+    opp: usize,
+) -> i32 {
+    use std::arch::aarch64::*;
+    let stack = &net.stacks[bucket];
+    let fc0_c = stack.fc0_c.as_ptr();
+    let zero = vdupq_n_s16(0);
+    let maxv = vdupq_n_s16(255);
+    let mut a = [vdupq_n_s32(0); 8];
+    let mut blk = [0u8; 16];
+
+    for (persp_idx, acc_src) in [(0usize, &state.acc[stm]), (1usize, &state.acc[opp])] {
+        let offset = 512 * persp_idx;
+        let mut j = 0usize;
+        while j < 512 {
+            let x0 = vminq_s16(vmaxq_s16(vld1q_s16(acc_src.as_ptr().add(j)), zero), maxv);
+            let x1 = vminq_s16(vmaxq_s16(vld1q_s16(acc_src.as_ptr().add(j + 8)), zero), maxv);
+            let y0 = vminq_s16(vmaxq_s16(vld1q_s16(acc_src.as_ptr().add(j + 512)), zero), maxv);
+            let y1 = vminq_s16(vmaxq_s16(vld1q_s16(acc_src.as_ptr().add(j + 8 + 512)), zero), maxv);
+            let q0 = vshrq_n_u16::<9>(vreinterpretq_u16_s16(vmulq_s16(x0, y0)));
+            let q1 = vshrq_n_u16::<9>(vreinterpretq_u16_s16(vmulq_s16(x1, y1)));
+            let packed = vcombine_u8(vqmovn_u16(q0), vqmovn_u16(q1));
+            vst1q_u8(blk.as_mut_ptr(), packed);
+            let base_chunk = (offset + j) / 4;
+            for c in 0..4usize {
+                if blk[c * 4] | blk[c * 4 + 1] | blk[c * 4 + 2] | blk[c * 4 + 3] == 0 {
+                    continue;
+                }
+                let x = u32::from_le_bytes([
+                    blk[c * 4],
+                    blk[c * 4 + 1],
+                    blk[c * 4 + 2],
+                    blk[c * 4 + 3],
+                ]);
+                let xv = vreinterpretq_s8_u8(vreinterpretq_u8_u32(vdupq_n_u32(x)));
+                let xlo = vget_low_s8(xv);
+                let xhi = vget_high_s8(xv);
+                let w = fc0_c.add((base_chunk + c) * 128);
+                for g in 0..8 {
+                    let wv = vld1q_s8(w.add(g * 16));
+                    let plo = vmull_s8(xlo, vget_low_s8(wv));
+                    let phi = vmull_s8(xhi, vget_high_s8(wv));
+                    let slo = vpaddlq_s16(plo);
+                    let shi = vpaddlq_s16(phi);
+                    let o01 = vpadd_s32(vget_low_s32(slo), vget_high_s32(slo));
+                    let o23 = vpadd_s32(vget_low_s32(shi), vget_high_s32(shi));
+                    a[g] = vaddq_s32(a[g], vcombine_s32(o01, o23));
+                }
+            }
+            j += 16;
+        }
+    }
+    finish_fc0_neon(stack, a)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn finish_fc0_neon(stack: &LegacyStack, a: [std::arch::aarch64::int32x4_t; 8]) -> i32 {
+    use std::arch::aarch64::*;
+    let mut fc0_out = [0i32; L2];
+    for g in 0..8 {
+        vst1q_s32(fc0_out.as_mut_ptr().add(g * 4), a[g]);
+    }
+    for j in 0..L2 {
+        fc0_out[j] = fc0_out[j].wrapping_add(stack.fc0_bias[j]);
+    }
+    let (positional, _) = stack.propagate_from_fc0(&fc0_out);
+    positional
+}
+
+/// Fused feature-transform + sparse fc_0 kernel (ARMv8.2 NEON dotprod).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn evaluate_state_fused_neon_dot(
+    net: &LegacyNetwork,
+    state: &AccState,
+    bucket: usize,
+    stm: usize,
+    opp: usize,
+) -> i32 {
+    use std::arch::aarch64::*;
+    let stack = &net.stacks[bucket];
+    let fc0_c = stack.fc0_c.as_ptr();
+    let zero = vdupq_n_s16(0);
+    let maxv = vdupq_n_s16(255);
+    let mut a = [vdupq_n_s32(0); 8];
+    let mut blk = [0u8; 16];
+
+    for (persp_idx, acc_src) in [(0usize, &state.acc[stm]), (1usize, &state.acc[opp])] {
+        let offset = 512 * persp_idx;
+        let mut j = 0usize;
+        while j < 512 {
+            let x0 = vminq_s16(vmaxq_s16(vld1q_s16(acc_src.as_ptr().add(j)), zero), maxv);
+            let x1 = vminq_s16(vmaxq_s16(vld1q_s16(acc_src.as_ptr().add(j + 8)), zero), maxv);
+            let y0 = vminq_s16(vmaxq_s16(vld1q_s16(acc_src.as_ptr().add(j + 512)), zero), maxv);
+            let y1 = vminq_s16(vmaxq_s16(vld1q_s16(acc_src.as_ptr().add(j + 8 + 512)), zero), maxv);
+            let q0 = vshrq_n_u16::<9>(vreinterpretq_u16_s16(vmulq_s16(x0, y0)));
+            let q1 = vshrq_n_u16::<9>(vreinterpretq_u16_s16(vmulq_s16(x1, y1)));
+            let packed = vcombine_u8(vqmovn_u16(q0), vqmovn_u16(q1));
+            vst1q_u8(blk.as_mut_ptr(), packed);
+            let base_chunk = (offset + j) / 4;
+            for c in 0..4usize {
+                if blk[c * 4] | blk[c * 4 + 1] | blk[c * 4 + 2] | blk[c * 4 + 3] == 0 {
+                    continue;
+                }
+                let x = u32::from_le_bytes([
+                    blk[c * 4],
+                    blk[c * 4 + 1],
+                    blk[c * 4 + 2],
+                    blk[c * 4 + 3],
+                ]);
+                let xv = vreinterpretq_s8_u8(vreinterpretq_u8_u32(vdupq_n_u32(x)));
+                let w = fc0_c.add((base_chunk + c) * 128);
+                for g in 0..8 {
+                    let wv = vld1q_s8(w.add(g * 16));
+                    a[g] = vdotq_s32(a[g], xv, wv);
+                }
+            }
+            j += 16;
+        }
+    }
+    finish_fc0_neon(stack, a)
+}
+
 /// Evaluates the network on a position (full accumulator refresh).
 /// Returns the raw NNUE value from the side to move's perspective, scaled by `OutputScale`
 /// (i.e. `psqt/OutputScale + positional/OutputScale`).
@@ -1547,7 +1773,7 @@ mod tests {
                     let mut exp_rem: Vec<u16> = opsq.iter().filter(|x| !npsq.contains(x)).cloned().collect();
                     let mut exp_add: Vec<u16> = npsq.iter().filter(|x| !opsq.contains(x)).cloned().collect();
                     // dirty derived psq
-                    let sim = (c == Color::White) as usize;
+                    let _sim = (c == Color::White) as usize;
                     let der_rem = halfka_make_index(c, dp.from, dp.pc, bb, mir);
                     let der_add = halfka_make_index(c, dp.to, dp.pc, bb, mir);
                     let mut got_rem = vec![der_rem as u16];
@@ -1659,7 +1885,7 @@ mod tests {
             println!("do_move+undo capture: {:?}", t.elapsed() / 20000);
         }
         // legal + gives_check over all pseudo moves
-        let mut p4 = pos.clone();
+        let p4 = pos.clone();
         let t = urandom();
         let mut cnt = 0usize;
         for _ in 0..2000 {

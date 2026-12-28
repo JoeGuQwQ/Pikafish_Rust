@@ -9,16 +9,20 @@ use std::sync::OnceLock;
 
 use crate::eval::nnue::legacy::L1;
 
-/// Selected SIMD backend. The best supported backend is chosen at startup by
-/// benchmarking (see `Network::select_fastest_backend`).
+/// Selected SIMD backend. Tiers mirror the official universal build targets.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
     Scalar = 0,
-    Avx2 = 1,
-    AvxVnni = 2,
-    Avx512 = 3,
-    Avx512Vnni = 4,
+    Sse41Popcnt = 1,
+    Avx2 = 2,
+    Bmi2 = 3,
+    AvxVnni = 4,
+    Avx512 = 5,
+    Vnni512 = 6,
+    Avx512Icl = 7,
+    ArmV8 = 8,
+    ArmV8DotProd = 9,
 }
 
 const BACKEND_AUTO: u8 = 255;
@@ -28,11 +32,22 @@ static AUTO_BACKEND: OnceLock<Backend> = OnceLock::new();
 impl Backend {
     pub fn name(self) -> &'static str {
         match self {
-            Backend::Scalar => "scalar",
-            Backend::Avx2 => "avx2",
-            Backend::AvxVnni => "avxvnni",
-            Backend::Avx512 => "avx512bw",
-            Backend::Avx512Vnni => "avx512vnni",
+            Backend::Scalar => {
+                if cfg!(target_arch = "x86_64") {
+                    "x86-64"
+                } else {
+                    "generic-64"
+                }
+            }
+            Backend::Sse41Popcnt => "x86-64-sse41-popcnt",
+            Backend::Avx2 => "x86-64-avx2",
+            Backend::Bmi2 => "x86-64-bmi2",
+            Backend::AvxVnni => "x86-64-avxvnni",
+            Backend::Avx512 => "x86-64-avx512",
+            Backend::Vnni512 => "x86-64-vnni512",
+            Backend::Avx512Icl => "x86-64-avx512icl",
+            Backend::ArmV8 => "armv8",
+            Backend::ArmV8DotProd => "armv8-dotprod",
         }
     }
 }
@@ -40,34 +55,88 @@ impl Backend {
 #[inline]
 fn decode_backend(v: u8) -> Backend {
     match v {
-        1 => Backend::Avx2,
-        2 => Backend::AvxVnni,
-        3 => Backend::Avx512,
-        4 => Backend::Avx512Vnni,
+        1 => Backend::Sse41Popcnt,
+        2 => Backend::Avx2,
+        3 => Backend::Bmi2,
+        4 => Backend::AvxVnni,
+        5 => Backend::Avx512,
+        6 => Backend::Vnni512,
+        7 => Backend::Avx512Icl,
+        8 => Backend::ArmV8,
+        9 => Backend::ArmV8DotProd,
         _ => Backend::Scalar,
     }
 }
 
-/// Returns the hardware-supported backends, from slowest to fastest priority.
+/// AMD Excavator (family 15h) and Zen/Zen+/Zen2 (family 17h) implement
+/// pdep/pext via microcode; the reference universal build avoids BMI2 there.
+#[cfg(target_arch = "x86_64")]
+fn has_slow_bmi2() -> bool {
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    let _ = __cpuid_count(0, 0);
+    let leaf0 = __cpuid(0);
+    let amd = leaf0.ebx == 0x6874_7541
+        && leaf0.edx == 0x6974_6E65
+        && leaf0.ecx == 0x444D_4163;
+    if !amd {
+        return false;
+    }
+    let leaf1 = __cpuid(1);
+    let base = (leaf1.eax >> 8) & 0xf;
+    let ext = (leaf1.eax >> 20) & 0xff;
+    let family = if base == 0xf { base + ext } else { base };
+    family == 0x15 || family == 0x17
+}
+
+/// Returns the hardware-supported backends in ascending capability order,
+/// following the official universal dispatch tiers:
+/// sse41-popcnt -> bmi2 (or avx2) -> avxvnni / avx512 -> vnni512 -> avx512icl.
 pub fn supported_backends() -> Vec<Backend> {
     let mut out = vec![Backend::Scalar];
     #[cfg(target_arch = "x86_64")]
     {
-        let avx2 = std::is_x86_feature_detected!("avx2");
-        if avx2 {
-            out.push(Backend::Avx2);
-            if std::is_x86_feature_detected!("avxvnni") {
-                out.push(Backend::AvxVnni);
-            }
-            let avx512 = std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512bw")
-                && std::is_x86_feature_detected!("avx512vl");
-            if avx512 {
-                out.push(Backend::Avx512);
-                if std::is_x86_feature_detected!("avx512vnni") {
-                    out.push(Backend::Avx512Vnni);
+        let sse41 = std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("popcnt");
+        if sse41 {
+            out.push(Backend::Sse41Popcnt);
+            if std::is_x86_feature_detected!("avx2") {
+                let bmi2 = std::is_x86_feature_detected!("bmi2") && !has_slow_bmi2();
+                if bmi2 {
+                    out.push(Backend::Bmi2);
+                } else {
+                    out.push(Backend::Avx2);
+                }
+                let avx512 = std::is_x86_feature_detected!("avx512f")
+                    && std::is_x86_feature_detected!("avx512vl")
+                    && std::is_x86_feature_detected!("avx512bw");
+                if avx512 {
+                    if std::is_x86_feature_detected!("avx512vnni") {
+                        let icl = std::is_x86_feature_detected!("avx512ifma")
+                            && std::is_x86_feature_detected!("avx512vbmi")
+                            && std::is_x86_feature_detected!("avx512vbmi2")
+                            && std::is_x86_feature_detected!("avx512vpopcntdq")
+                            && std::is_x86_feature_detected!("avx512bitalg")
+                            && std::is_x86_feature_detected!("vpclmulqdq")
+                            && std::is_x86_feature_detected!("gfni")
+                            && std::is_x86_feature_detected!("vaes");
+                        if icl {
+                            out.push(Backend::Avx512Icl);
+                        } else {
+                            out.push(Backend::Vnni512);
+                        }
+                    } else {
+                        out.push(Backend::Avx512);
+                    }
+                } else if std::is_x86_feature_detected!("avxvnni") {
+                    out.push(Backend::AvxVnni);
                 }
             }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        out.push(Backend::ArmV8);
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            out.push(Backend::ArmV8DotProd);
         }
     }
     out
@@ -98,7 +167,6 @@ pub fn selected_backend_name() -> &'static str {
     backend().name()
 }
 
-/// Hardware capability checks (kept for tests and feature gating).
 #[inline]
 pub fn avxvnni_available() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -157,6 +225,21 @@ pub fn avx512vnni_available() -> bool {
     }
 }
 
+#[inline]
+pub fn sse41_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("popcnt")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Prefetches a single cache line at `ptr`.
 #[inline]
 pub fn prefetch_line(ptr: *const i8) {
@@ -201,15 +284,30 @@ pub fn add_i8_row(acc: &mut [i16; L1], row: &[i8]) {
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { add_i8_row_avx512(acc, row) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
                 unsafe { add_i8_row_avx2(acc, row) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { add_i8_row_sse(acc, row) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { add_i8_row_neon(acc, row) };
+                return;
+            }
+            _ => {}
         }
     }
     add_i8_row_scalar(acc, row);
@@ -252,15 +350,30 @@ pub fn sub_i8_row(acc: &mut [i16; L1], row: &[i8]) {
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { sub_i8_row_avx512(acc, row) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
                 unsafe { sub_i8_row_avx2(acc, row) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { sub_i8_row_sse(acc, row) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { sub_i8_row_neon(acc, row) };
+                return;
+            }
+            _ => {}
         }
     }
     sub_i8_row_scalar(acc, row);
@@ -303,15 +416,30 @@ pub fn transform_perspective(acc: &[i16; L1], out: &mut [u8; L1], perspective: u
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { transform_perspective_avx512(acc, out, offset) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
                 unsafe { transform_perspective_avx2(acc, out, offset) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { transform_perspective_sse(acc, out, offset) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { transform_perspective_neon(acc, out, offset) };
+                return;
+            }
+            _ => {}
         }
     }
     transform_perspective_scalar(acc, out, offset);
@@ -338,15 +466,30 @@ pub fn transform_perspective_nnz(
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { transform_perspective_nnz_avx512(acc, out, offset, nnz, nnz_len) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
                 unsafe { transform_perspective_nnz_avx2(acc, out, offset, nnz, nnz_len) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { transform_perspective_nnz_sse(acc, out, offset, nnz, nnz_len) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { transform_perspective_nnz_neon(acc, out, offset, nnz, nnz_len) };
+                return;
+            }
+            _ => {}
         }
     }
     for j in 0..L1 / 2 {
@@ -457,11 +600,20 @@ pub fn dot_u8_i8(input: &[u8], row: &[i8], len: usize) -> i32 {
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni => return unsafe { dot_u8_i8_avx512_vnni(input, row, len) },
+            Backend::Vnni512 | Backend::Avx512Icl => return unsafe { dot_u8_i8_avx512_vnni(input, row, len) },
             Backend::Avx512 => return unsafe { dot_u8_i8_avx512(input, row, len) },
             Backend::AvxVnni => return unsafe { dot_u8_i8_vnni(input, row, len) },
-            Backend::Avx2 => return unsafe { dot_u8_i8_avx2(input, row, len) },
+            Backend::Avx2 | Backend::Bmi2 => return unsafe { dot_u8_i8_avx2(input, row, len) },
+            Backend::Sse41Popcnt => return unsafe { dot_u8_i8_sse(input, row, len) },
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => return unsafe { dot_u8_i8_neon(input, row, len) },
+            _ => {}
         }
     }
     dot_u8_i8_scalar(input, row, len)
@@ -547,15 +699,30 @@ pub fn apply_rows_tiled(
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { apply_rows_tiled_avx512(input, output, add_rows, sub_rows) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
                 unsafe { apply_rows_tiled_avx2(input, output, add_rows, sub_rows) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { apply_rows_tiled_sse(input, output, add_rows, sub_rows) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { apply_rows_tiled_neon(input, output, add_rows, sub_rows) };
+                return;
+            }
+            _ => {}
         }
     }
     output.copy_from_slice(input);
@@ -636,15 +803,30 @@ pub fn apply_psqt_tiled(
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { apply_psqt_tiled_avx512(input, output, add_rows, sub_rows) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
                 unsafe { apply_psqt_tiled_avx2(input, output, add_rows, sub_rows) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { apply_psqt_tiled_sse(input, output, add_rows, sub_rows) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { apply_psqt_tiled_neon(input, output, add_rows, sub_rows) };
+                return;
+            }
+            _ => {}
         }
     }
     output.copy_from_slice(input);
@@ -689,15 +871,30 @@ pub fn add_rows_inplace(acc: &mut [i16; L1], rows: &[*const i8]) {
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { add_rows_inplace_avx512(acc, rows) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
                 unsafe { add_rows_inplace_avx2(acc, rows) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { add_rows_inplace_sse(acc, rows) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { add_rows_inplace_neon(acc, rows) };
+                return;
+            }
+            _ => {}
         }
     }
     for &row in rows {
@@ -747,15 +944,30 @@ pub fn add_psqt_inplace(psqt: &mut [i32; 16], rows: &[*const i32]) {
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { add_psqt_inplace_avx512(psqt, rows) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
                 unsafe { add_psqt_inplace_avx2(psqt, rows) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { add_psqt_inplace_sse(psqt, rows) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { add_psqt_inplace_neon(psqt, rows) };
+                return;
+            }
+            _ => {}
         }
     }
     for &row in rows {
@@ -789,15 +1001,30 @@ pub fn apply_rows_delta_inplace(
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { apply_rows_delta_inplace_avx512(acc, add_rows, sub_rows) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
                 unsafe { apply_rows_delta_inplace_avx2(acc, add_rows, sub_rows) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { apply_rows_delta_inplace_sse(acc, add_rows, sub_rows) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { apply_rows_delta_inplace_neon(acc, add_rows, sub_rows) };
+                return;
+            }
+            _ => {}
         }
     }
     for &row in add_rows {
@@ -868,31 +1095,30 @@ pub fn add_acc_into(dst: &mut [i16; L1], src: &[i16; L1]) {
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { add_acc_into_avx512(dst, src) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
-                unsafe {
-                    use std::arch::x86_64::*;
-                    let mut i = 0usize;
-                    while i + 16 <= L1 {
-                        let a = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
-                        let b = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
-                        _mm256_storeu_si256(
-                            dst.as_mut_ptr().add(i) as *mut __m256i,
-                            _mm256_add_epi16(a, b),
-                        );
-                        i += 16;
-                    }
-                    while i < L1 {
-                        dst[i] = dst[i].wrapping_add(src[i]);
-                        i += 1;
-                    }
-                }
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
+                unsafe { add_acc_into_avx2(dst, src) };
+                return;
+            }
+            Backend::Sse41Popcnt => {
+                unsafe { add_acc_into_sse(dst, src) };
                 return;
             }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { add_acc_into_neon(dst, src) };
+                return;
+            }
+            _ => {}
         }
     }
     for i in 0..L1 {
@@ -904,26 +1130,30 @@ pub fn add_psqt_into(dst: &mut [i32; 16], src: &[i32; 16]) {
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni | Backend::Avx512 => {
+            Backend::Avx512 | Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { add_psqt_into_avx512(dst, src) };
                 return;
             }
-            Backend::AvxVnni | Backend::Avx2 => {
-                unsafe {
-                    use std::arch::x86_64::*;
-                    let a0 = _mm256_loadu_si256(dst.as_ptr() as *const __m256i);
-                    let a1 = _mm256_loadu_si256(dst.as_ptr().add(8) as *const __m256i);
-                    let b0 = _mm256_loadu_si256(src.as_ptr() as *const __m256i);
-                    let b1 = _mm256_loadu_si256(src.as_ptr().add(8) as *const __m256i);
-                    _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(a0, b0));
-                    _mm256_storeu_si256(
-                        dst.as_mut_ptr().add(8) as *mut __m256i,
-                        _mm256_add_epi32(a1, b1),
-                    );
-                }
+            Backend::Avx2 | Backend::Bmi2 | Backend::AvxVnni => {
+                unsafe { add_psqt_into_avx2(dst, src) };
+                return;
+            }
+            Backend::Sse41Popcnt => {
+                unsafe { add_psqt_into_sse(dst, src) };
                 return;
             }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 | Backend::ArmV8DotProd => {
+                unsafe { add_psqt_into_neon(dst, src) };
+                return;
+            }
+            _ => {}
         }
     }
     for i in 0..16 {
@@ -943,7 +1173,7 @@ pub fn fc0_chunks_avx2(
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni => {
+            Backend::Vnni512 | Backend::Avx512Icl => {
                 unsafe { fc0_chunks_avx512_vnni(fc0_c, transformed, chunks, out) };
                 return;
             }
@@ -955,11 +1185,30 @@ pub fn fc0_chunks_avx2(
                 unsafe { fc0_chunks_vnni(fc0_c, transformed, chunks, out) };
                 return;
             }
-            Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 => {
                 unsafe { fc0_chunks_avx2_impl(fc0_c, transformed, chunks, out) };
                 return;
             }
+            Backend::Sse41Popcnt => {
+                unsafe { fc0_chunks_sse(fc0_c, transformed, chunks, out) };
+                return;
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 => {
+                unsafe { fc0_chunks_neon(fc0_c, transformed, chunks, out) };
+                return;
+            }
+            Backend::ArmV8DotProd => {
+                unsafe { fc0_chunks_neon_dot(fc0_c, transformed, chunks, out) };
+                return;
+            }
+            _ => {}
         }
     }
     for &c in chunks {
@@ -1074,7 +1323,7 @@ pub fn propagate_fc1_fc2(
     #[cfg(target_arch = "x86_64")]
     {
         match backend() {
-            Backend::Avx512Vnni => {
+            Backend::Vnni512 | Backend::Avx512Icl => {
                 return unsafe {
                     propagate_fc1_fc2_avx512_vnni(
                         fc0_out,
@@ -1107,7 +1356,7 @@ pub fn propagate_fc1_fc2(
                     )
                 }
             }
-            Backend::Avx2 => {
+            Backend::Avx2 | Backend::Bmi2 => {
                 return unsafe {
                     propagate_fc1_fc2_avx2(
                         fc0_out,
@@ -1118,7 +1367,47 @@ pub fn propagate_fc1_fc2(
                     )
                 }
             }
+            Backend::Sse41Popcnt => {
+                return unsafe {
+                    propagate_fc1_fc2_sse(
+                        fc0_out,
+                        fc1_weights,
+                        fc1_bias,
+                        fc2_weights,
+                        fc2_bias,
+                    )
+                }
+            }
             Backend::Scalar => {}
+            _ => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        match backend() {
+            Backend::ArmV8 => {
+                return unsafe {
+                    propagate_fc1_fc2_neon(
+                        fc0_out,
+                        fc1_weights,
+                        fc1_bias,
+                        fc2_weights,
+                        fc2_bias,
+                    )
+                }
+            }
+            Backend::ArmV8DotProd => {
+                return unsafe {
+                    propagate_fc1_fc2_neon_dot(
+                        fc0_out,
+                        fc1_weights,
+                        fc1_bias,
+                        fc2_weights,
+                        fc2_bias,
+                    )
+                }
+            }
+            _ => {}
         }
     }
     propagate_fc1_fc2_scalar(fc0_out, fc1_weights, fc1_bias, fc2_weights, fc2_bias)
@@ -1762,6 +2051,983 @@ unsafe fn propagate_fc1_fc2_avx512(
     fc2_out + (fc0_out[30] - fc0_out[31])
 }
 
+
+// =========================================================================
+// SSE4.1 / SSSE3 kernels (x86-64-sse41-popcnt tier: snb/ivb)
+// =========================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn add_i8_row_sse(acc: &mut [i16; L1], row: &[i8]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= L1 {
+        let b = _mm_loadu_si128(row.as_ptr().add(i) as *const __m128i);
+        let lo = _mm_cvtepi8_epi16(b);
+        let hi = _mm_cvtepi8_epi16(_mm_srli_si128::<8>(b));
+        let a0 = _mm_loadu_si128(acc.as_ptr().add(i) as *const __m128i);
+        let a1 = _mm_loadu_si128(acc.as_ptr().add(i + 8) as *const __m128i);
+        _mm_storeu_si128(acc.as_mut_ptr().add(i) as *mut __m128i, _mm_add_epi16(a0, lo));
+        _mm_storeu_si128(acc.as_mut_ptr().add(i + 8) as *mut __m128i, _mm_add_epi16(a1, hi));
+        i += 16;
+    }
+    while i < L1 {
+        acc[i] = acc[i].wrapping_add(row[i] as i16);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn sub_i8_row_sse(acc: &mut [i16; L1], row: &[i8]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= L1 {
+        let b = _mm_loadu_si128(row.as_ptr().add(i) as *const __m128i);
+        let lo = _mm_cvtepi8_epi16(b);
+        let hi = _mm_cvtepi8_epi16(_mm_srli_si128::<8>(b));
+        let a0 = _mm_loadu_si128(acc.as_ptr().add(i) as *const __m128i);
+        let a1 = _mm_loadu_si128(acc.as_ptr().add(i + 8) as *const __m128i);
+        _mm_storeu_si128(acc.as_mut_ptr().add(i) as *mut __m128i, _mm_sub_epi16(a0, lo));
+        _mm_storeu_si128(acc.as_mut_ptr().add(i + 8) as *mut __m128i, _mm_sub_epi16(a1, hi));
+        i += 16;
+    }
+    while i < L1 {
+        acc[i] = acc[i].wrapping_sub(row[i] as i16);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn transform_perspective_sse(acc: &[i16; L1], out: &mut [u8; L1], offset: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm_setzero_si128();
+    let maxv = _mm_set1_epi16(255);
+    let mut j = 0usize;
+    while j + 16 <= L1 / 2 {
+        let x0 = _mm_loadu_si128(acc.as_ptr().add(j) as *const __m128i);
+        let x1 = _mm_loadu_si128(acc.as_ptr().add(j + 8) as *const __m128i);
+        let y0 = _mm_loadu_si128(acc.as_ptr().add(j + L1 / 2) as *const __m128i);
+        let y1 = _mm_loadu_si128(acc.as_ptr().add(j + 8 + L1 / 2) as *const __m128i);
+        let x0 = _mm_min_epi16(_mm_max_epi16(x0, zero), maxv);
+        let x1 = _mm_min_epi16(_mm_max_epi16(x1, zero), maxv);
+        let y0 = _mm_min_epi16(_mm_max_epi16(y0, zero), maxv);
+        let y1 = _mm_min_epi16(_mm_max_epi16(y1, zero), maxv);
+        let q0 = _mm_srli_epi16::<9>(_mm_mullo_epi16(x0, y0));
+        let q1 = _mm_srli_epi16::<9>(_mm_mullo_epi16(x1, y1));
+        let packed = _mm_packus_epi16(q0, q1);
+        _mm_storeu_si128(out.as_mut_ptr().add(offset + j) as *mut __m128i, packed);
+        j += 16;
+    }
+    while j < L1 / 2 {
+        let s0 = (acc[j] as i32).clamp(0, 255);
+        let s1 = (acc[j + L1 / 2] as i32).clamp(0, 255);
+        out[offset + j] = ((s0 * s1) / 512) as u8;
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn transform_perspective_nnz_sse(
+    acc: &[i16; L1],
+    out: &mut [u8; L1],
+    offset: usize,
+    nnz: &mut [u16; L1],
+    nnz_len: &mut usize,
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm_setzero_si128();
+    let maxv = _mm_set1_epi16(255);
+    let mut j = 0usize;
+    let mut n = *nnz_len;
+    while j + 16 <= L1 / 2 {
+        let x0 = _mm_loadu_si128(acc.as_ptr().add(j) as *const __m128i);
+        let x1 = _mm_loadu_si128(acc.as_ptr().add(j + 8) as *const __m128i);
+        let y0 = _mm_loadu_si128(acc.as_ptr().add(j + L1 / 2) as *const __m128i);
+        let y1 = _mm_loadu_si128(acc.as_ptr().add(j + 8 + L1 / 2) as *const __m128i);
+        let x0 = _mm_min_epi16(_mm_max_epi16(x0, zero), maxv);
+        let x1 = _mm_min_epi16(_mm_max_epi16(x1, zero), maxv);
+        let y0 = _mm_min_epi16(_mm_max_epi16(y0, zero), maxv);
+        let y1 = _mm_min_epi16(_mm_max_epi16(y1, zero), maxv);
+        let q0 = _mm_srli_epi16::<9>(_mm_mullo_epi16(x0, y0));
+        let q1 = _mm_srli_epi16::<9>(_mm_mullo_epi16(x1, y1));
+        let packed = _mm_packus_epi16(q0, q1);
+        _mm_storeu_si128(out.as_mut_ptr().add(offset + j) as *mut __m128i, packed);
+        let mut nz = !(_mm_movemask_epi8(_mm_cmpeq_epi8(packed, zero)) as u32) & 0xFFFF;
+        while nz != 0 {
+            let b = nz.trailing_zeros() as usize;
+            if n < L1 {
+                nnz[n] = (offset + j + b) as u16;
+                n += 1;
+            }
+            nz &= nz - 1;
+        }
+        j += 16;
+    }
+    *nnz_len = n;
+    while j < L1 / 2 {
+        let s0 = (acc[j] as i32).clamp(0, 255);
+        let s1 = (acc[j + L1 / 2] as i32).clamp(0, 255);
+        let v = ((s0 * s1) / 512) as u8;
+        out[offset + j] = v;
+        if v != 0 && *nnz_len < L1 {
+            nnz[*nnz_len] = (offset + j) as u16;
+            *nnz_len += 1;
+        }
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn dot_u8_i8_sse(input: &[u8], row: &[i8], len: usize) -> i32 {
+    use std::arch::x86_64::*;
+    let ones = _mm_set1_epi16(1);
+    let mut acc = _mm_setzero_si128();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let x = _mm_loadu_si128(input.as_ptr().add(i) as *const __m128i);
+        let w = _mm_loadu_si128(row.as_ptr().add(i) as *const __m128i);
+        let p = _mm_maddubs_epi16(x, w);
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(p, ones));
+        i += 16;
+    }
+    let mut lanes = [0i32; 4];
+    _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, acc);
+    let mut sum: i32 = lanes.iter().sum();
+    while i < len {
+        sum = sum.wrapping_add((input[i] as i32) * (row[i] as i32));
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn apply_rows_tiled_sse(
+    input: &[i16; L1],
+    output: &mut [i16; L1],
+    add_rows: &[*const i8],
+    sub_rows: &[*const i8],
+) {
+    use std::arch::x86_64::*;
+    let mut chunk = 0usize;
+    while chunk + 16 <= L1 {
+        if chunk + 128 < L1 {
+            for &row in add_rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+            for &row in sub_rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+        }
+        let mut a0 = _mm_loadu_si128(input.as_ptr().add(chunk) as *const __m128i);
+        let mut a1 = _mm_loadu_si128(input.as_ptr().add(chunk + 8) as *const __m128i);
+        for &row in add_rows {
+            let b = _mm_loadu_si128(row.add(chunk) as *const __m128i);
+            a0 = _mm_add_epi16(a0, _mm_cvtepi8_epi16(b));
+            a1 = _mm_add_epi16(a1, _mm_cvtepi8_epi16(_mm_srli_si128::<8>(b)));
+        }
+        for &row in sub_rows {
+            let b = _mm_loadu_si128(row.add(chunk) as *const __m128i);
+            a0 = _mm_sub_epi16(a0, _mm_cvtepi8_epi16(b));
+            a1 = _mm_sub_epi16(a1, _mm_cvtepi8_epi16(_mm_srli_si128::<8>(b)));
+        }
+        _mm_storeu_si128(output.as_mut_ptr().add(chunk) as *mut __m128i, a0);
+        _mm_storeu_si128(output.as_mut_ptr().add(chunk + 8) as *mut __m128i, a1);
+        chunk += 16;
+    }
+    while chunk < L1 {
+        let mut v = input[chunk];
+        for &row in add_rows {
+            v = v.wrapping_add(*row.add(chunk) as i16);
+        }
+        for &row in sub_rows {
+            v = v.wrapping_sub(*row.add(chunk) as i16);
+        }
+        output[chunk] = v;
+        chunk += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn apply_psqt_tiled_sse(
+    input: &[i32; 16],
+    output: &mut [i32; 16],
+    add_rows: &[*const i32],
+    sub_rows: &[*const i32],
+) {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm_loadu_si128(input.as_ptr() as *const __m128i);
+    let mut a1 = _mm_loadu_si128(input.as_ptr().add(4) as *const __m128i);
+    let mut a2 = _mm_loadu_si128(input.as_ptr().add(8) as *const __m128i);
+    let mut a3 = _mm_loadu_si128(input.as_ptr().add(12) as *const __m128i);
+    for &row in add_rows {
+        a0 = _mm_add_epi32(a0, _mm_loadu_si128(row as *const __m128i));
+        a1 = _mm_add_epi32(a1, _mm_loadu_si128(row.add(4) as *const __m128i));
+        a2 = _mm_add_epi32(a2, _mm_loadu_si128(row.add(8) as *const __m128i));
+        a3 = _mm_add_epi32(a3, _mm_loadu_si128(row.add(12) as *const __m128i));
+    }
+    for &row in sub_rows {
+        a0 = _mm_sub_epi32(a0, _mm_loadu_si128(row as *const __m128i));
+        a1 = _mm_sub_epi32(a1, _mm_loadu_si128(row.add(4) as *const __m128i));
+        a2 = _mm_sub_epi32(a2, _mm_loadu_si128(row.add(8) as *const __m128i));
+        a3 = _mm_sub_epi32(a3, _mm_loadu_si128(row.add(12) as *const __m128i));
+    }
+    _mm_storeu_si128(output.as_mut_ptr() as *mut __m128i, a0);
+    _mm_storeu_si128(output.as_mut_ptr().add(4) as *mut __m128i, a1);
+    _mm_storeu_si128(output.as_mut_ptr().add(8) as *mut __m128i, a2);
+    _mm_storeu_si128(output.as_mut_ptr().add(12) as *mut __m128i, a3);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn add_rows_inplace_sse(acc: &mut [i16; L1], rows: &[*const i8]) {
+    use std::arch::x86_64::*;
+    let mut chunk = 0usize;
+    while chunk + 16 <= L1 {
+        if chunk + 128 < L1 {
+            for &row in rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+        }
+        let mut a0 = _mm_loadu_si128(acc.as_ptr().add(chunk) as *const __m128i);
+        let mut a1 = _mm_loadu_si128(acc.as_ptr().add(chunk + 8) as *const __m128i);
+        for &row in rows {
+            let b = _mm_loadu_si128(row.add(chunk) as *const __m128i);
+            a0 = _mm_add_epi16(a0, _mm_cvtepi8_epi16(b));
+            a1 = _mm_add_epi16(a1, _mm_cvtepi8_epi16(_mm_srli_si128::<8>(b)));
+        }
+        _mm_storeu_si128(acc.as_mut_ptr().add(chunk) as *mut __m128i, a0);
+        _mm_storeu_si128(acc.as_mut_ptr().add(chunk + 8) as *mut __m128i, a1);
+        chunk += 16;
+    }
+    while chunk < L1 {
+        let mut v = acc[chunk];
+        for &row in rows {
+            v = v.wrapping_add(*row.add(chunk) as i16);
+        }
+        acc[chunk] = v;
+        chunk += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn add_psqt_inplace_sse(psqt: &mut [i32; 16], rows: &[*const i32]) {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm_loadu_si128(psqt.as_ptr() as *const __m128i);
+    let mut a1 = _mm_loadu_si128(psqt.as_ptr().add(4) as *const __m128i);
+    let mut a2 = _mm_loadu_si128(psqt.as_ptr().add(8) as *const __m128i);
+    let mut a3 = _mm_loadu_si128(psqt.as_ptr().add(12) as *const __m128i);
+    for &row in rows {
+        a0 = _mm_add_epi32(a0, _mm_loadu_si128(row as *const __m128i));
+        a1 = _mm_add_epi32(a1, _mm_loadu_si128(row.add(4) as *const __m128i));
+        a2 = _mm_add_epi32(a2, _mm_loadu_si128(row.add(8) as *const __m128i));
+        a3 = _mm_add_epi32(a3, _mm_loadu_si128(row.add(12) as *const __m128i));
+    }
+    _mm_storeu_si128(psqt.as_mut_ptr() as *mut __m128i, a0);
+    _mm_storeu_si128(psqt.as_mut_ptr().add(4) as *mut __m128i, a1);
+    _mm_storeu_si128(psqt.as_mut_ptr().add(8) as *mut __m128i, a2);
+    _mm_storeu_si128(psqt.as_mut_ptr().add(12) as *mut __m128i, a3);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn apply_rows_delta_inplace_sse(
+    acc: &mut [i16; L1],
+    add_rows: &[*const i8],
+    sub_rows: &[*const i8],
+) {
+    use std::arch::x86_64::*;
+    let mut chunk = 0usize;
+    while chunk + 16 <= L1 {
+        if chunk + 128 < L1 {
+            for &row in add_rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+            for &row in sub_rows {
+                prefetch_line(row.add(chunk + 128));
+            }
+        }
+        let mut a0 = _mm_loadu_si128(acc.as_ptr().add(chunk) as *const __m128i);
+        let mut a1 = _mm_loadu_si128(acc.as_ptr().add(chunk + 8) as *const __m128i);
+        for &row in add_rows {
+            let b = _mm_loadu_si128(row.add(chunk) as *const __m128i);
+            a0 = _mm_add_epi16(a0, _mm_cvtepi8_epi16(b));
+            a1 = _mm_add_epi16(a1, _mm_cvtepi8_epi16(_mm_srli_si128::<8>(b)));
+        }
+        for &row in sub_rows {
+            let b = _mm_loadu_si128(row.add(chunk) as *const __m128i);
+            a0 = _mm_sub_epi16(a0, _mm_cvtepi8_epi16(b));
+            a1 = _mm_sub_epi16(a1, _mm_cvtepi8_epi16(_mm_srli_si128::<8>(b)));
+        }
+        _mm_storeu_si128(acc.as_mut_ptr().add(chunk) as *mut __m128i, a0);
+        _mm_storeu_si128(acc.as_mut_ptr().add(chunk + 8) as *mut __m128i, a1);
+        chunk += 16;
+    }
+    while chunk < L1 {
+        let mut v = acc[chunk];
+        for &row in add_rows {
+            v = v.wrapping_add(*row.add(chunk) as i16);
+        }
+        for &row in sub_rows {
+            v = v.wrapping_sub(*row.add(chunk) as i16);
+        }
+        acc[chunk] = v;
+        chunk += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn add_acc_into_sse(dst: &mut [i16; L1], src: &[i16; L1]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 8 <= L1 {
+        let a = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+        let b = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, _mm_add_epi16(a, b));
+        i += 8;
+    }
+    while i < L1 {
+        dst[i] = dst[i].wrapping_add(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn add_psqt_into_sse(dst: &mut [i32; 16], src: &[i32; 16]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i < 16 {
+        let a = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+        let b = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, _mm_add_epi32(a, b));
+        i += 4;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_acc_into_avx2(dst: &mut [i16; L1], src: &[i16; L1]) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= L1 {
+        let a = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
+        let b = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+        _mm256_storeu_si256(
+            dst.as_mut_ptr().add(i) as *mut __m256i,
+            _mm256_add_epi16(a, b),
+        );
+        i += 16;
+    }
+    while i < L1 {
+        dst[i] = dst[i].wrapping_add(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_psqt_into_avx2(dst: &mut [i32; 16], src: &[i32; 16]) {
+    use std::arch::x86_64::*;
+    let a0 = _mm256_loadu_si256(dst.as_ptr() as *const __m256i);
+    let a1 = _mm256_loadu_si256(dst.as_ptr().add(8) as *const __m256i);
+    let b0 = _mm256_loadu_si256(src.as_ptr() as *const __m256i);
+    let b1 = _mm256_loadu_si256(src.as_ptr().add(8) as *const __m256i);
+    _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(a0, b0));
+    _mm256_storeu_si256(
+        dst.as_mut_ptr().add(8) as *mut __m256i,
+        _mm256_add_epi32(a1, b1),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn fc0_chunks_sse(
+    fc0_c: &[i8],
+    transformed: &[u8; L1],
+    chunks: &[u16],
+    out: &mut [i32; 32],
+) {
+    use std::arch::x86_64::*;
+    let ones = _mm_set1_epi16(1);
+    let mut acc = [_mm_setzero_si128(); 8];
+    let wp = fc0_c.as_ptr();
+    for &c in chunks {
+        let ci = c as usize;
+        let x = u32::from_le_bytes([
+            transformed[ci * 4],
+            transformed[ci * 4 + 1],
+            transformed[ci * 4 + 2],
+            transformed[ci * 4 + 3],
+        ]) as i32;
+        let xv = _mm_set1_epi32(x);
+        let w = wp.add(ci * 128);
+        for g in 0..8 {
+            let wv = _mm_loadu_si128(w.add(g * 16) as *const __m128i);
+            let p = _mm_maddubs_epi16(xv, wv);
+            acc[g] = _mm_add_epi32(acc[g], _mm_madd_epi16(p, ones));
+        }
+    }
+    let mut buf = [0i32; 32];
+    for g in 0..8 {
+        _mm_storeu_si128(buf.as_mut_ptr().add(g * 4) as *mut __m128i, acc[g]);
+    }
+    for j in 0..32 {
+        out[j] = out[j].wrapping_add(buf[j]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn propagate_fc1_fc2_sse(
+    fc0_out: &[i32; 32],
+    fc1_weights: &[i8],
+    fc1_bias: &[i32; 32],
+    fc2_weights: &[i8],
+    fc2_bias: i32,
+) -> i32 {
+    use std::arch::x86_64::*;
+    let mut concat = [0u8; 128];
+    for i in 0..32 {
+        let x = fc0_out[i] as i64;
+        concat[i] = (((x * x) >> 21).min(127)) as u8;
+        concat[32 + i] = ((fc0_out[i] >> 7).clamp(0, 127)) as u8;
+    }
+    let ones = _mm_set1_epi16(1);
+    let mut fc1_out = [0i32; 32];
+    let inp = [
+        _mm_loadu_si128(concat.as_ptr() as *const __m128i),
+        _mm_loadu_si128(concat.as_ptr().add(16) as *const __m128i),
+        _mm_loadu_si128(concat.as_ptr().add(32) as *const __m128i),
+        _mm_loadu_si128(concat.as_ptr().add(48) as *const __m128i),
+    ];
+    for j in 0..32 {
+        let w = fc1_weights.as_ptr().add(j * 64);
+        let mut acc = _mm_setzero_si128();
+        for k in 0..4 {
+            let wv = _mm_loadu_si128(w.add(k * 16) as *const __m128i);
+            let p = _mm_maddubs_epi16(inp[k], wv);
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(p, ones));
+        }
+        let mut lanes = [0i32; 4];
+        _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, acc);
+        fc1_out[j] = fc1_bias[j].wrapping_add(lanes.iter().sum::<i32>());
+    }
+    for i in 0..32 {
+        let x = fc1_out[i] as i64;
+        concat[64 + i] = (((x * x) >> 19).min(127)) as u8;
+        concat[96 + i] = ((fc1_out[i] >> 6).clamp(0, 127)) as u8;
+    }
+    let mut acc = _mm_setzero_si128();
+    for k in 0..8 {
+        let x = _mm_loadu_si128(concat.as_ptr().add(k * 16) as *const __m128i);
+        let w = _mm_loadu_si128(fc2_weights.as_ptr().add(k * 16) as *const __m128i);
+        let p = _mm_maddubs_epi16(x, w);
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(p, ones));
+    }
+    let mut lanes = [0i32; 4];
+    _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, acc);
+    let fc2_out = fc2_bias.wrapping_add(lanes.iter().sum::<i32>());
+    fc2_out + (fc0_out[30] - fc0_out[31])
+}
+
+
+// =========================================================================
+// ARM64 NEON kernels (armv8 / armv8-dotprod)
+// =========================================================================
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn add_i8_row_neon(acc: &mut [i16; L1], row: &[i8]) {
+    use std::arch::aarch64::*;
+    let mut i = 0usize;
+    while i + 16 <= L1 {
+        let b = vld1q_s8(row.as_ptr().add(i));
+        let lo = vmovl_s8(vget_low_s8(b));
+        let hi = vmovl_s8(vget_high_s8(b));
+        let a0 = vld1q_s16(acc.as_ptr().add(i));
+        let a1 = vld1q_s16(acc.as_ptr().add(i + 8));
+        vst1q_s16(acc.as_mut_ptr().add(i), vaddq_s16(a0, lo));
+        vst1q_s16(acc.as_mut_ptr().add(i + 8), vaddq_s16(a1, hi));
+        i += 16;
+    }
+    while i < L1 {
+        acc[i] = acc[i].wrapping_add(row[i] as i16);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn sub_i8_row_neon(acc: &mut [i16; L1], row: &[i8]) {
+    use std::arch::aarch64::*;
+    let mut i = 0usize;
+    while i + 16 <= L1 {
+        let b = vld1q_s8(row.as_ptr().add(i));
+        let lo = vmovl_s8(vget_low_s8(b));
+        let hi = vmovl_s8(vget_high_s8(b));
+        let a0 = vld1q_s16(acc.as_ptr().add(i));
+        let a1 = vld1q_s16(acc.as_ptr().add(i + 8));
+        vst1q_s16(acc.as_mut_ptr().add(i), vsubq_s16(a0, lo));
+        vst1q_s16(acc.as_mut_ptr().add(i + 8), vsubq_s16(a1, hi));
+        i += 16;
+    }
+    while i < L1 {
+        acc[i] = acc[i].wrapping_sub(row[i] as i16);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn transform_perspective_neon(acc: &[i16; L1], out: &mut [u8; L1], offset: usize) {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_s16(0);
+    let maxv = vdupq_n_s16(255);
+    let mut j = 0usize;
+    while j + 16 <= L1 / 2 {
+        let x0 = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(j)), zero), maxv);
+        let x1 = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(j + 8)), zero), maxv);
+        let y0 = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(j + L1 / 2)), zero), maxv);
+        let y1 = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(j + 8 + L1 / 2)), zero), maxv);
+        let q0 = vshrq_n_u16::<9>(vreinterpretq_u16_s16(vmulq_s16(x0, y0)));
+        let q1 = vshrq_n_u16::<9>(vreinterpretq_u16_s16(vmulq_s16(x1, y1)));
+        let n0 = vqmovn_u16(q0);
+        let n1 = vqmovn_u16(q1);
+        vst1q_u8(out.as_mut_ptr().add(offset + j), vcombine_u8(n0, n1));
+        j += 16;
+    }
+    while j < L1 / 2 {
+        let s0 = (acc[j] as i32).clamp(0, 255);
+        let s1 = (acc[j + L1 / 2] as i32).clamp(0, 255);
+        out[offset + j] = ((s0 * s1) / 512) as u8;
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn transform_perspective_nnz_neon(
+    acc: &[i16; L1],
+    out: &mut [u8; L1],
+    offset: usize,
+    nnz: &mut [u16; L1],
+    nnz_len: &mut usize,
+) {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_s16(0);
+    let maxv = vdupq_n_s16(255);
+    let mut j = 0usize;
+    let mut n = *nnz_len;
+    while j + 16 <= L1 / 2 {
+        let x0 = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(j)), zero), maxv);
+        let x1 = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(j + 8)), zero), maxv);
+        let y0 = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(j + L1 / 2)), zero), maxv);
+        let y1 = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(j + 8 + L1 / 2)), zero), maxv);
+        let q0 = vshrq_n_u16::<9>(vreinterpretq_u16_s16(vmulq_s16(x0, y0)));
+        let q1 = vshrq_n_u16::<9>(vreinterpretq_u16_s16(vmulq_s16(x1, y1)));
+        let n0 = vqmovn_u16(q0);
+        let n1 = vqmovn_u16(q1);
+        vst1q_u8(out.as_mut_ptr().add(offset + j), vcombine_u8(n0, n1));
+        for b in 0..16usize {
+            if out[offset + j + b] != 0 && n < L1 {
+                nnz[n] = (offset + j + b) as u16;
+                n += 1;
+            }
+        }
+        j += 16;
+    }
+    *nnz_len = n;
+    while j < L1 / 2 {
+        let s0 = (acc[j] as i32).clamp(0, 255);
+        let s1 = (acc[j + L1 / 2] as i32).clamp(0, 255);
+        let v = ((s0 * s1) / 512) as u8;
+        out[offset + j] = v;
+        if v != 0 && *nnz_len < L1 {
+            nnz[*nnz_len] = (offset + j) as u16;
+            *nnz_len += 1;
+        }
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_u8_i8_neon(input: &[u8], row: &[i8], len: usize) -> i32 {
+    use std::arch::aarch64::*;
+    let mut acc = vdupq_n_s32(0);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let x = vld1q_u8(input.as_ptr().add(i));
+        let w = vld1q_s8(row.as_ptr().add(i));
+        let xl = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(x)));
+        let xh = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(x)));
+        let wl = vmovl_s8(vget_low_s8(w));
+        let wh = vmovl_s8(vget_high_s8(w));
+        acc = vmlal_s16(acc, vget_low_s16(xl), vget_low_s16(wl));
+        acc = vmlal_high_s16(acc, xl, wl);
+        acc = vmlal_s16(acc, vget_low_s16(xh), vget_low_s16(wh));
+        acc = vmlal_high_s16(acc, xh, wh);
+        i += 16;
+    }
+    let mut sum = vaddvq_s32(acc);
+    while i < len {
+        sum = sum.wrapping_add((input[i] as i32) * (row[i] as i32));
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn apply_rows_tiled_neon(
+    input: &[i16; L1],
+    output: &mut [i16; L1],
+    add_rows: &[*const i8],
+    sub_rows: &[*const i8],
+) {
+    use std::arch::aarch64::*;
+    let mut chunk = 0usize;
+    while chunk + 16 <= L1 {
+        let mut a0 = vld1q_s16(input.as_ptr().add(chunk));
+        let mut a1 = vld1q_s16(input.as_ptr().add(chunk + 8));
+        for &row in add_rows {
+            let b = vld1q_s8(row.add(chunk));
+            a0 = vaddq_s16(a0, vmovl_s8(vget_low_s8(b)));
+            a1 = vaddq_s16(a1, vmovl_s8(vget_high_s8(b)));
+        }
+        for &row in sub_rows {
+            let b = vld1q_s8(row.add(chunk));
+            a0 = vsubq_s16(a0, vmovl_s8(vget_low_s8(b)));
+            a1 = vsubq_s16(a1, vmovl_s8(vget_high_s8(b)));
+        }
+        vst1q_s16(output.as_mut_ptr().add(chunk), a0);
+        vst1q_s16(output.as_mut_ptr().add(chunk + 8), a1);
+        chunk += 16;
+    }
+    while chunk < L1 {
+        let mut v = input[chunk];
+        for &row in add_rows {
+            v = v.wrapping_add(*row.add(chunk) as i16);
+        }
+        for &row in sub_rows {
+            v = v.wrapping_sub(*row.add(chunk) as i16);
+        }
+        output[chunk] = v;
+        chunk += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn apply_psqt_tiled_neon(
+    input: &[i32; 16],
+    output: &mut [i32; 16],
+    add_rows: &[*const i32],
+    sub_rows: &[*const i32],
+) {
+    use std::arch::aarch64::*;
+    let mut a = [
+        vld1q_s32(input.as_ptr()),
+        vld1q_s32(input.as_ptr().add(4)),
+        vld1q_s32(input.as_ptr().add(8)),
+        vld1q_s32(input.as_ptr().add(12)),
+    ];
+    for &row in add_rows {
+        for k in 0..4 {
+            a[k] = vaddq_s32(a[k], vld1q_s32(row.add(k * 4)));
+        }
+    }
+    for &row in sub_rows {
+        for k in 0..4 {
+            a[k] = vsubq_s32(a[k], vld1q_s32(row.add(k * 4)));
+        }
+    }
+    for k in 0..4 {
+        vst1q_s32(output.as_mut_ptr().add(k * 4), a[k]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn add_rows_inplace_neon(acc: &mut [i16; L1], rows: &[*const i8]) {
+    use std::arch::aarch64::*;
+    let mut chunk = 0usize;
+    while chunk + 16 <= L1 {
+        let mut a0 = vld1q_s16(acc.as_ptr().add(chunk));
+        let mut a1 = vld1q_s16(acc.as_ptr().add(chunk + 8));
+        for &row in rows {
+            let b = vld1q_s8(row.add(chunk));
+            a0 = vaddq_s16(a0, vmovl_s8(vget_low_s8(b)));
+            a1 = vaddq_s16(a1, vmovl_s8(vget_high_s8(b)));
+        }
+        vst1q_s16(acc.as_mut_ptr().add(chunk), a0);
+        vst1q_s16(acc.as_mut_ptr().add(chunk + 8), a1);
+        chunk += 16;
+    }
+    while chunk < L1 {
+        let mut v = acc[chunk];
+        for &row in rows {
+            v = v.wrapping_add(*row.add(chunk) as i16);
+        }
+        acc[chunk] = v;
+        chunk += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn add_psqt_inplace_neon(psqt: &mut [i32; 16], rows: &[*const i32]) {
+    use std::arch::aarch64::*;
+    let mut a = [
+        vld1q_s32(psqt.as_ptr()),
+        vld1q_s32(psqt.as_ptr().add(4)),
+        vld1q_s32(psqt.as_ptr().add(8)),
+        vld1q_s32(psqt.as_ptr().add(12)),
+    ];
+    for &row in rows {
+        for k in 0..4 {
+            a[k] = vaddq_s32(a[k], vld1q_s32(row.add(k * 4)));
+        }
+    }
+    for k in 0..4 {
+        vst1q_s32(psqt.as_mut_ptr().add(k * 4), a[k]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn apply_rows_delta_inplace_neon(
+    acc: &mut [i16; L1],
+    add_rows: &[*const i8],
+    sub_rows: &[*const i8],
+) {
+    use std::arch::aarch64::*;
+    let mut chunk = 0usize;
+    while chunk + 16 <= L1 {
+        let mut a0 = vld1q_s16(acc.as_ptr().add(chunk));
+        let mut a1 = vld1q_s16(acc.as_ptr().add(chunk + 8));
+        for &row in add_rows {
+            let b = vld1q_s8(row.add(chunk));
+            a0 = vaddq_s16(a0, vmovl_s8(vget_low_s8(b)));
+            a1 = vaddq_s16(a1, vmovl_s8(vget_high_s8(b)));
+        }
+        for &row in sub_rows {
+            let b = vld1q_s8(row.add(chunk));
+            a0 = vsubq_s16(a0, vmovl_s8(vget_low_s8(b)));
+            a1 = vsubq_s16(a1, vmovl_s8(vget_high_s8(b)));
+        }
+        vst1q_s16(acc.as_mut_ptr().add(chunk), a0);
+        vst1q_s16(acc.as_mut_ptr().add(chunk + 8), a1);
+        chunk += 16;
+    }
+    while chunk < L1 {
+        let mut v = acc[chunk];
+        for &row in add_rows {
+            v = v.wrapping_add(*row.add(chunk) as i16);
+        }
+        for &row in sub_rows {
+            v = v.wrapping_sub(*row.add(chunk) as i16);
+        }
+        acc[chunk] = v;
+        chunk += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn add_acc_into_neon(dst: &mut [i16; L1], src: &[i16; L1]) {
+    use std::arch::aarch64::*;
+    let mut i = 0usize;
+    while i + 8 <= L1 {
+        let a = vld1q_s16(dst.as_ptr().add(i));
+        let b = vld1q_s16(src.as_ptr().add(i));
+        vst1q_s16(dst.as_mut_ptr().add(i), vaddq_s16(a, b));
+        i += 8;
+    }
+    while i < L1 {
+        dst[i] = dst[i].wrapping_add(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn add_psqt_into_neon(dst: &mut [i32; 16], src: &[i32; 16]) {
+    use std::arch::aarch64::*;
+    for k in 0..4 {
+        let a = vld1q_s32(dst.as_ptr().add(k * 4));
+        let b = vld1q_s32(src.as_ptr().add(k * 4));
+        vst1q_s32(dst.as_mut_ptr().add(k * 4), vaddq_s32(a, b));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn fc0_chunks_neon(
+    fc0_c: &[i8],
+    transformed: &[u8; L1],
+    chunks: &[u16],
+    out: &mut [i32; 32],
+) {
+    use std::arch::aarch64::*;
+    let mut acc = [vdupq_n_s32(0); 8];
+    let wp = fc0_c.as_ptr();
+    for &c in chunks {
+        let ci = c as usize;
+        let x = u32::from_le_bytes([
+            transformed[ci * 4],
+            transformed[ci * 4 + 1],
+            transformed[ci * 4 + 2],
+            transformed[ci * 4 + 3],
+        ]);
+        let xv = vreinterpretq_s8_u8(vreinterpretq_u8_u32(vdupq_n_u32(x)));
+        let xlo = vget_low_s8(xv);
+        let xhi = vget_high_s8(xv);
+        let w = wp.add(ci * 128);
+        for g in 0..8 {
+            let wv = vld1q_s8(w.add(g * 16));
+            let plo = vmull_s8(xlo, vget_low_s8(wv));
+            let phi = vmull_s8(xhi, vget_high_s8(wv));
+            let slo = vpaddlq_s16(plo);
+            let shi = vpaddlq_s16(phi);
+            let o01 = vpadd_s32(vget_low_s32(slo), vget_high_s32(slo));
+            let o23 = vpadd_s32(vget_low_s32(shi), vget_high_s32(shi));
+            acc[g] = vaddq_s32(acc[g], vcombine_s32(o01, o23));
+        }
+    }
+    let mut buf = [0i32; 32];
+    for g in 0..8 {
+        vst1q_s32(buf.as_mut_ptr().add(g * 4), acc[g]);
+    }
+    for j in 0..32 {
+        out[j] = out[j].wrapping_add(buf[j]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn fc0_chunks_neon_dot(
+    fc0_c: &[i8],
+    transformed: &[u8; L1],
+    chunks: &[u16],
+    out: &mut [i32; 32],
+) {
+    use std::arch::aarch64::*;
+    let mut acc = [vdupq_n_s32(0); 8];
+    let wp = fc0_c.as_ptr();
+    for &c in chunks {
+        let ci = c as usize;
+        let x = u32::from_le_bytes([
+            transformed[ci * 4],
+            transformed[ci * 4 + 1],
+            transformed[ci * 4 + 2],
+            transformed[ci * 4 + 3],
+        ]);
+        let xv = vreinterpretq_s8_u8(vreinterpretq_u8_u32(vdupq_n_u32(x)));
+        let w = wp.add(ci * 128);
+        for g in 0..8 {
+            let wv = vld1q_s8(w.add(g * 16));
+            acc[g] = vdotq_s32(acc[g], xv, wv);
+        }
+    }
+    let mut buf = [0i32; 32];
+    for g in 0..8 {
+        vst1q_s32(buf.as_mut_ptr().add(g * 4), acc[g]);
+    }
+    for j in 0..32 {
+        out[j] = out[j].wrapping_add(buf[j]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn propagate_fc1_fc2_neon(
+    fc0_out: &[i32; 32],
+    fc1_weights: &[i8],
+    fc1_bias: &[i32; 32],
+    fc2_weights: &[i8],
+    fc2_bias: i32,
+) -> i32 {
+    use std::arch::aarch64::*;
+    let mut concat = [0u8; 128];
+    for i in 0..32 {
+        let x = fc0_out[i] as i64;
+        concat[i] = (((x * x) >> 21).min(127)) as u8;
+        concat[32 + i] = ((fc0_out[i] >> 7).clamp(0, 127)) as u8;
+    }
+    let mut fc1_out = [0i32; 32];
+    for j in 0..32 {
+        let w = fc1_weights.as_ptr().add(j * 64);
+        let mut acc = vdupq_n_s32(0);
+        for k in 0..4 {
+            let x = vld1q_s8(concat.as_ptr().add(k * 16) as *const i8);
+            let wv = vld1q_s8(w.add(k * 16));
+            let plo = vmull_s8(vget_low_s8(x), vget_low_s8(wv));
+            let phi = vmull_s8(vget_high_s8(x), vget_high_s8(wv));
+            acc = vaddq_s32(acc, vpaddlq_s16(plo));
+            acc = vaddq_s32(acc, vpaddlq_s16(phi));
+        }
+        fc1_out[j] = fc1_bias[j].wrapping_add(vaddvq_s32(acc));
+    }
+    for i in 0..32 {
+        let x = fc1_out[i] as i64;
+        concat[64 + i] = (((x * x) >> 19).min(127)) as u8;
+        concat[96 + i] = ((fc1_out[i] >> 6).clamp(0, 127)) as u8;
+    }
+    let mut acc = vdupq_n_s32(0);
+    for k in 0..8 {
+        let x = vld1q_s8(concat.as_ptr().add(k * 16) as *const i8);
+        let w = vld1q_s8(fc2_weights.as_ptr().add(k * 16));
+        let plo = vmull_s8(vget_low_s8(x), vget_low_s8(w));
+        let phi = vmull_s8(vget_high_s8(x), vget_high_s8(w));
+        acc = vaddq_s32(acc, vpaddlq_s16(plo));
+        acc = vaddq_s32(acc, vpaddlq_s16(phi));
+    }
+    let fc2_out = fc2_bias.wrapping_add(vaddvq_s32(acc));
+    fc2_out + (fc0_out[30] - fc0_out[31])
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn propagate_fc1_fc2_neon_dot(
+    fc0_out: &[i32; 32],
+    fc1_weights: &[i8],
+    fc1_bias: &[i32; 32],
+    fc2_weights: &[i8],
+    fc2_bias: i32,
+) -> i32 {
+    use std::arch::aarch64::*;
+    let mut concat = [0u8; 128];
+    for i in 0..32 {
+        let x = fc0_out[i] as i64;
+        concat[i] = (((x * x) >> 21).min(127)) as u8;
+        concat[32 + i] = ((fc0_out[i] >> 7).clamp(0, 127)) as u8;
+    }
+    let inp = [
+        vld1q_s8(concat.as_ptr() as *const i8),
+        vld1q_s8(concat.as_ptr().add(16) as *const i8),
+        vld1q_s8(concat.as_ptr().add(32) as *const i8),
+        vld1q_s8(concat.as_ptr().add(48) as *const i8),
+    ];
+    let mut fc1_out = [0i32; 32];
+    for j in 0..32 {
+        let w = fc1_weights.as_ptr().add(j * 64);
+        let mut acc = vdupq_n_s32(0);
+        for k in 0..4 {
+            let wv = vld1q_s8(w.add(k * 16));
+            acc = vdotq_s32(acc, inp[k], wv);
+        }
+        fc1_out[j] = fc1_bias[j].wrapping_add(vaddvq_s32(acc));
+    }
+    for i in 0..32 {
+        let x = fc1_out[i] as i64;
+        concat[64 + i] = (((x * x) >> 19).min(127)) as u8;
+        concat[96 + i] = ((fc1_out[i] >> 6).clamp(0, 127)) as u8;
+    }
+    let mut acc = vdupq_n_s32(0);
+    for k in 0..8 {
+        let x = vld1q_s8(concat.as_ptr().add(k * 16) as *const i8);
+        let w = vld1q_s8(fc2_weights.as_ptr().add(k * 16));
+        acc = vdotq_s32(acc, x, w);
+    }
+    let fc2_out = fc2_bias.wrapping_add(vaddvq_s32(acc));
+    fc2_out + (fc0_out[30] - fc0_out[31])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1821,6 +3087,10 @@ mod tests {
         let fc2_w: Vec<i8> = (0..128).map(|_| (lcg(&mut seed) % 256) as i8).collect();
         let fc2_b = 123i32;
         let scalar = propagate_fc1_fc2_scalar(&fc0_out, &fc1_w, &fc1_b, &fc2_w, fc2_b);
+        assert_eq!(
+            propagate_fc1_fc2(&fc0_out, &fc1_w, &fc1_b, &fc2_w, fc2_b),
+            scalar
+        );
         #[cfg(target_arch = "x86_64")]
         if avxvnni_available() {
             let vnni = unsafe {
@@ -1865,6 +3135,7 @@ mod tests {
         let dot_in: Vec<u8> = (0..L1).map(|_| (lcg(&mut seed) % 128) as u8).collect();
         let dot_row: Vec<i8> = (0..L1).map(|_| (lcg(&mut seed) % 256) as i8).collect();
 
+        let prev = backend();
         let backends = supported_backends();
         for b in backends {
             set_backend(b);
@@ -2008,8 +3279,7 @@ mod tests {
                 b
             );
         }
-        // Restore fastest hardware-priority selection.
-        set_backend(supported_backends().into_iter().last().unwrap_or(Backend::Scalar));
+        set_backend(prev);
     }
 
     #[test]

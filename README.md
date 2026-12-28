@@ -1,11 +1,11 @@
 # Pikafish-Rust
 
-纯 Rust 实现的中国象棋引擎，兼容 Pikafish 的 UCI 协议与外部 NNUE 权重 `pikafish.nnue`。零第三方运行时依赖（仅 `std`），stable Rust，可在 Windows / Linux / macOS / Android 上运行；x86_64 上内置标量 / AVX2 / AVX-VNNI / AVX-512BW / AVX-512 VNNI 多套 SIMD 内核，启动时自动微基准测速选择最快后端（并输出 `info string SIMD backend: ...`）。
+纯 Rust 实现的中国象棋引擎，兼容 Pikafish 的 UCI 协议与外部 NNUE 权重 `pikafish.nnue`。零第三方运行时依赖（仅 `std`），stable Rust，可在 Windows / Linux / macOS / Android 上运行；x86_64 与 ARM64 均内置多套 SIMD 内核（x86_64：x86-64 基线 / SSE4.1+POPCNT / AVX2 / BMI2 / AVX-VNNI / AVX-512BW / AVX-512 VNNI / AVX-512 ICL；ARM64：NEON / NEON dotprod），启动时自动微基准测速选择最快后端（并输出 `info string SIMD backend: ...`）。
 
 ## 特性
 
 - **棋规与走法**：90 格位棋盘（`u128` 位图）、预计算攻击表、增量 Zobrist、合法着法生成与 make/unmake；完整处理九宫、河界、马腿、象眼、炮架、将帅照面、应将、困毙/将死，以及重复局面、长将/长捉、60 回合与子力不足和棋判定。
-- **NNUE**：支持现有 `pikafish.nnue`（HalfKAv2_hm + FullThreats，16 层栈，LEB128 权重段，`OutputScale=16`）的严格结构校验、自实现 Zstd 解压、DirtyThreats 增量累加器 + Finny 刷新缓存 + 按视角惰性推导、特征变换与稀疏 fc0/fc1/fc2 融合 AVX-VNNI / AVX2 内核，以及 AVX-512BW / AVX-512 VNNI 变体（运行时测速选择最快，全部与标量逐位一致）。
+- **NNUE**：支持现有 `pikafish.nnue`（HalfKAv2_hm + FullThreats，16 层栈，LEB128 权重段，`OutputScale=16`）的严格结构校验、自实现 Zstd 解压、DirtyThreats 增量累加器 + Finny 刷新缓存 + 按视角惰性推导、特征变换与稀疏 fc0/fc1/fc2 融合内核（x86_64 的 SSE4.1/AVX2/AVX-VNNI/AVX-512BW/AVX-512 VNNI/AVX-512 ICL 与 ARM64 的 NEON/NEON dotprod 变体，运行时测速选择最快，全部与标量逐位一致）。
 - **搜索**：迭代加深 PVS、渴望窗口、置换表（分片互斥、代际老化、`Hash` 可调、`hashfull`）、静态搜索、将军延伸、空着裁剪、后期着法缩减、置换表/杀手/历史/反击着法排序、MultiPV、单线程或 Lazy SMP 多线程（`Threads`）。规则判定先于置换表截断；固定深度/节点单线程结果确定。
 - **UCI 接口**：兼容基线命令与选项默认值，新增 `EvalFile` 以加载同架构的新权重；权重重载是事务性的（搜索中拒绝、失败保留原网络）；无有效权重时仍完成握手并明确拒绝搜索（`bestmove 0000`）；畸形输入只返回 `info string` 错误，不 panic。
 - **架构扩展**：`src/eval/nnue/` 下按架构适配层组织，`ARCHITECTURE_LOADERS` 注册入口按文件内容自动识别网络；`docs/NNUE_ARCHITECTURE.md` 给出当前扩展接口与新架构（含官方 K6H4/2026 格式）接入的最小改动清单与测试要求。
@@ -19,7 +19,20 @@ cargo build --release
 # 产物：target/release/pikafish-rust（Windows 为 pikafish-rust.exe）
 ```
 
-零第三方 crate：`Cargo.toml` 不含 `[dependencies]`。核心（规则、搜索、NNUE 推理）为安全代码，`unsafe` 仅限 `src/eval/nnue/simd.rs` 中的 x86_64 SIMD 内核（运行时检测/测速与标量回退）。
+零第三方 crate：`Cargo.toml` 不含 `[dependencies]`。核心（规则、搜索、NNUE 推理）为安全代码，`unsafe` 仅限 `src/eval/nnue/simd.rs` 与 `src/eval/nnue/legacy.rs` 中的 x86_64/ARM64 SIMD 内核（运行时检测/测速与标量回退）。
+
+运行时 CPU 调度档位与官方 universal 版本的非 Linux 映射保持一致（仅保留以下 8 项，不再保留旧的 `p4p`/`mrm` → `x86-64` 基线验证映射）：
+
+| 代表 CPU | 选中架构 |
+| --- | --- |
+| snb / ivb | `x86-64-sse41-popcnt` |
+| hsw / skl | `x86-64-bmi2` |
+| skx | `x86-64-avx512` |
+| clx | `x86-64-vnni512` |
+| icl | `x86-64-avx512icl` |
+| adl | `x86-64-avxvnni` |
+
+（AMD Excavator / Zen / Zen+ / Zen2 因 BMI2 微码较慢，按官方逻辑退回 `x86-64-avx2`；更老的 CPU 仍保留 `x86-64` 标量基线回退。ARM64 支持 `armv8`（NEON）与 `armv8-dotprod`（额外启用 NEON dotprod 指令）。）
 
 ## 运行
 
@@ -79,6 +92,7 @@ cargo test --release
 
 - 单元测试：攻击表、走法生成与 perft（起始局面 44 / 1920 / 79666 / 3290240）、FEN 往返、将帅照面、重复/60 回合/子力不足、Zobrist、置换表、NNUE 特征偏移（PSQ 689、威胁 45547）、LEB128、Zstd 自测、SIMD 与标量一致性。
 - 集成测试（`tests/uci.rs`）：启动真实二进制验证握手与选项、perft、搜索结果合法性/PV、固定深度确定性、EvalFile 事务性、畸形输入容错、无权重降级、MultiPV/Threads。
+- 后端一致性测试（`tests/backend_eval.rs`）：在真实 `pikafish.nnue` 上遍历当前硬件支持的所有 SIMD 后端，验证其 `evaluate_state_parts` 与标量后端逐值一致。
 - 可选真实权重测试（需要解压后的权重 `pikafish.raw.nnue`，默认在系统临时目录或 `PIKAFISH_RAW` 指定）：
   ```sh
   cargo test --release -- --ignored

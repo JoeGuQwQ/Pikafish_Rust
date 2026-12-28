@@ -179,13 +179,19 @@
 - 注：4.3 节中“官方使用 K6H4 新格式权重”的判断有误；官方 2026-09-25 二进制与本仓库使用的是同一旧格式权重（`HalfKAv2_hm + FullThreats`），差异来自官方仓库后续 master 已迁移到 K6H4。
 
 
-## 4.5 多 SIMD 变体与启动测速（类似官方 universal 版）
+## 4.5 多 SIMD 变体与启动测速（对齐官方 universal 架构档位）
 
-- **新增后端**：`Scalar` / `AVX2` / `AVX-VNNI` / `AVX-512BW`（AVX512F+BW+VL）/ `AVX-512 VNNI`（AVX512F+BW+VL+VNNI）。
-- **AVX-512BW 内核**：32 lane i16 的行加减/合并（`add_i8_row`/`sub_i8_row`/`apply_rows_tiled`/`add_rows_inplace`/`apply_rows_delta_inplace`/`add_acc_into`）、32 lane 特征变换（`_mm512_cvtepi16_epi8` 直接输出 32 字节，无需 pack/permute）、16 lane i32 PSQT 行操作（单寄存器完成）。
-- **AVX-512 VNNI 内核**：`fc0` 稀疏 4 输入分块 `_mm512_dpbusd_epi32`（每条指令 16 个输出，32 输出仅需 2 条）、`fc1/fc2` 512-bit VNNI 点积、融合 `evaluate_state_fused_avx512_vnni`。
-- **AVX-512 非 VNNI 路径**：`_mm512_maddubs_epi16` + `_mm512_madd_epi16` 实现同布局的 `fc0/fc1/fc2` 与融合内核。
-- **AVX2 非 VNNI 补齐**：`propagate_fc1_fc2_avx2`（此前无 VNNI 时 fc1/fc2 回退标量）。
-- **启动自动测速**：`Network::load_file` 成功后调用 `Network::select_fastest_backend()`（每进程一次，`OnceLock`），对硬件支持的所有后端用真实网络权重运行一段代表性混合负载（`derive_full_cached` + `evaluate_state_parts`，两轮取较小值）并选择最快的；结果通过 `info string SIMD backend: <name>` 输出。无 AVX-512 的机器（如本机 i7-14700KF）会自动选择 `avxvnni`。
-- **一致性测试**：`simd::tests::all_supported_backends_match_scalar` 对所有硬件支持后端逐一验证行加减、特征变换（含 nnz）、点积、tiled 行操作、PSQT、fc0 稀疏分块、fc1/fc2 与标量逐位一致。
-- 说明：官方 universal 版是把多份完整引擎按不同 `-march` 编译后打包、启动实测整段搜索选优；本实现受“纯 Rust stable + 零第三方 crate”约束，采用同一份引擎内的多套 `#[target_feature]` 内核 + 启动微基准测速选择，效果等价且不增加二进制体积/构建复杂度。
+- **架构档位（`simd::Backend`）**：
+  - x86_64：`x86-64`（标量基线）、`x86-64-sse41-popcnt`、`x86-64-avx2`、`x86-64-bmi2`、`x86-64-avxvnni`、`x86-64-avx512`、`x86-64-vnni512`、`x86-64-avx512icl`。
+  - ARM64：`armv8`（NEON 基线）、`armv8-dotprod`（额外使用 `vdotq_s32`）。
+- **CPU 调度映射**：与官方 `scripts/check_universal.sh` 非 Linux 分支一致，仅保留 snb/ivb → `x86-64-sse41-popcnt`、hsw/skl → `x86-64-bmi2`、skx → `x86-64-avx512`、clx → `x86-64-vnni512`、icl → `x86-64-avx512icl`、adl → `x86-64-avxvnni` 六档架构映射（共 8 条 CPU 映射），不再保留 `p4p:x86-64` 与 `mrm:x86-64` 两条基线验证映射。调度按特性检测能力阶梯实现，与官方 `entry_x86.cpp::dispatch` 一致：AMD Excavator（15h）与 Zen/Zen+/Zen2（17h）检测到 BMI2 微码较慢时退回 `x86-64-avx2`；`avx512f/vl/bw` 缺失但支持 `avxvnni` 时（如 Alder Lake）选择 `x86-64-avxvnni`；`avx512vnni` 缺失时选择 `x86-64-avx512`；ICL 完整特性（ifma/vbmi/vbmi2/vpopcntdq/bitalg/vpclmulqdq/gfni/vaes）缺失时退回 `x86-64-vnni512`，否则选择 `x86-64-avx512icl`。更老的 CPU 保留标量基线回退。
+- **新增内核**：
+  - SSE4.1/SSSE3（`x86-64-sse41-popcnt`）：128-bit 行加减、特征变换（含 nnz 提取）、`dot_u8_i8`（`_mm_maddubs_epi16` + `_mm_madd_epi16`）、tiled 行/PSQT 操作、fc0 稀疏分块、fc1/fc2 与融合 `evaluate_state_fused_sse41`。
+  - AVX2 / BMI2 / AVX-VNNI / AVX-512BW / AVX-512 VNNI / AVX-512 ICL：完整内核集合（AVX-512 ICL 与 VNNI512 共用 VNNI 内核，按官方 ICL 特性检测选择）。
+  - ARM64 NEON：64/128-bit 行加减、特征变换（含 nnz 提取）、`vmlal_s16`/`vmlal_high_s16` 点积、tiled 行/PSQT 操作、fc0 稀疏分块、fc1/fc2 与融合 `evaluate_state_fused_neon`；`armv8-dotprod` 使用 `vdotq_s32` 加速 fc0/fc1/fc2 融合路径。
+- **启动自动测速**：`Network::load_file` 成功后调用 `Network::select_fastest_backend()`（每进程一次，`OnceLock`），对硬件支持的所有后端用真实网络权重运行一段代表性混合负载（`derive_full_cached` + `evaluate_state_parts`，两轮取较小值）并选择最快的；结果通过 `info string SIMD backend: <name>` 输出，`compiler` 命令输出 `Compilation architecture   : <name>`。无 AVX-512 的机器（如本机 i7-14700KF）会自动选择 `x86-64-avxvnni`；ARM64 机器会在 `armv8` 与 `armv8-dotprod` 间实测选择。
+- **一致性测试**：
+  - `simd::tests::all_supported_backends_match_scalar` 对所有硬件支持后端逐一验证行加减、特征变换（含 nnz）、点积、tiled 行操作、PSQT、fc0 稀疏分块、fc1/fc2 与标量逐位一致。
+  - `tests/backend_eval.rs` 在真实 `pikafish.nnue` 上验证所有硬件支持后端的 `evaluate_state_parts`（含融合路径）与标量后端逐值一致。
+- **跨平台构建**：发布流程同时构建 `linux-aarch64`、`android-aarch64`（arm64-v8a）以及包含 x86_64 + arm64 的 `macos-universal`，ARM 平台自动启用 NEON / dotprod 路径。
+- 说明：官方 universal 版是把多份完整引擎按不同 `-march` 编译后打包、启动实测整段搜索选优；本实现受“纯 Rust stable + 零第三方 crate”约束，采用同一份引擎内的多套 `#[target_feature]` / NEON 内核 + 启动微基准测速选择，效果等价且不增加二进制体积/构建复杂度。
