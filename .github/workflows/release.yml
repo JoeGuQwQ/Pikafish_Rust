@@ -193,7 +193,7 @@ jobs:
           cat > release-notes.md <<EOF
           Pikafish-Rust ${VERSION}
 
-          Pure Rust xiangqi engine compatible with the external Pikafish NNUE network \`pikafish.nnue\`.
+          Pure Rust xiangqi engine, merged with the latest official Pikafish master: K6H4 + FullThreats 2026 NNUE network \`pikafish.nnue\`, master search, move generator and UCI options.
 
           The release archive unpacks to a single folder \`pikafish-rust-${VERSION}/\` containing:
           - \`pikafish.nnue\` (default NNUE network)
