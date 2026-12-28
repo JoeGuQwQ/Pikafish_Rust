@@ -4,7 +4,7 @@
 //! The structure of the search (pruning, reductions, history heuristics) follows
 //! the reference Stockfish/Pikafish search closely, adapted to safe Rust.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -226,6 +226,8 @@ pub struct Searcher<'a> {
     pub is_main: bool,
     pub thread_id: usize,
     pub nodes: u64,
+    /// Per-thread published node counters (shared across all search threads).
+    pub shared_nodes: &'a [AtomicU64],
     pub sel_depth: i32,
     pub stopped: bool,
     pub optimism: [i32; 2],
@@ -274,6 +276,7 @@ impl<'a> Searcher<'a> {
         ponderhit: &'a AtomicBool,
         is_main: bool,
         thread_id: usize,
+        shared_nodes: &'a [AtomicU64],
     ) -> Searcher<'a> {
         let acc_stack = vec![net.new_acc_state(); MAX_PLY_USIZE];
         Searcher {
@@ -286,6 +289,7 @@ impl<'a> Searcher<'a> {
             is_main,
             thread_id,
             nodes: 0,
+            shared_nodes,
             sel_depth: 0,
             stopped: false,
             optimism: [0, 0],
@@ -413,7 +417,24 @@ impl<'a> Searcher<'a> {
     }
 
     #[inline]
+    fn publish_nodes(&self) {
+        if self.thread_id < self.shared_nodes.len() {
+            self.shared_nodes[self.thread_id].store(self.nodes, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn total_nodes(&self) -> u64 {
+        let mut total = 0u64;
+        for c in self.shared_nodes.iter() {
+            total += c.load(Ordering::Relaxed);
+        }
+        total
+    }
+
+    #[inline]
     fn check_time(&mut self) {
+        self.publish_nodes();
         if self.stopped {
             return;
         }
@@ -481,6 +502,7 @@ impl<'a> Searcher<'a> {
             let dirties = &mut self.dirties_stack[ply_usize];
             pos.do_move_with_check(m, gives_check, dirties);
         }
+        self.tt.prefetch(pos.key());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1965,6 +1987,10 @@ impl<'a> Searcher<'a> {
                 });
             }
         }
+        if !self.is_main && roots.len() > 1 {
+            let rot = self.thread_id % roots.len();
+            roots.rotate_left(rot);
+        }
         self.root_moves = roots;
     }
 
@@ -2081,14 +2107,17 @@ impl<'a> Searcher<'a> {
                 }
 
                 if self.is_main {
+                    self.publish_nodes();
                     let best = &self.root_moves[pv_idx];
+                    let total = self.total_nodes();
+                    let ms = self.limits.start.elapsed().as_millis() as u64;
                     let info = SearchInfo {
                         depth,
                         sel_depth: self.sel_depth,
                         multi_pv: pv_idx + 1,
                         score: best.score,
-                        nodes: self.nodes,
-                        nps: self.nps(),
+                        nodes: total,
+                        nps: if ms == 0 { total } else { total * 1000 / ms },
                         hashfull: self.tt.hashfull(),
                         time_ms: self.limits.start.elapsed().as_millis() as u64,
                         pv: best.pv.clone(),
@@ -2195,14 +2224,6 @@ impl<'a> Searcher<'a> {
         Some((self.best_move, self.best_value))
     }
 
-    fn nps(&self) -> u64 {
-        let ms = self.limits.start.elapsed().as_millis() as u64;
-        if ms == 0 {
-            self.nodes
-        } else {
-            self.nodes * 1000 / ms
-        }
-    }
 }
 
 // -------------------------------------------------------------------------
@@ -2325,6 +2346,8 @@ pub fn spawn_search(
         let threads = opts.threads.max(1);
         let mut handles = Vec::new();
         let root_for_helpers = root_pos.clone();
+        let shared: Arc<Vec<AtomicU64>> =
+            Arc::new((0..threads).map(|_| AtomicU64::new(0)).collect());
 
         for tid in 1..threads {
             let tt = tt.clone();
@@ -2334,12 +2357,15 @@ pub fn spawn_search(
             let mut pos = root_for_helpers.clone();
             let mut limits = limits.clone();
             let mut opts = opts.clone();
+            let shared = shared.clone();
             limits.movetime = 0;
             limits.time = [0, 0];
             limits.inc = [0, 0];
             opts.multi_pv = 1;
             handles.push(std::thread::spawn(move || {
-                let mut s = Searcher::new(&tt, &net, limits, opts, &stop, &ponderhit, false, tid);
+                let mut s = Searcher::new(
+                    &tt, &net, limits, opts, &stop, &ponderhit, false, tid, &shared,
+                );
                 let _ = s.iterate(&mut pos);
             }));
         }
@@ -2353,6 +2379,7 @@ pub fn spawn_search(
             &ponderhit_in,
             true,
             0,
+            &shared,
         );
         let mut pos = root_pos;
         let outcome = main.iterate(&mut pos);
@@ -2365,6 +2392,8 @@ pub fn spawn_search(
         for h in handles {
             let _ = h.join();
         }
+        main.publish_nodes();
+        let total_nodes: u64 = shared.iter().map(|c| c.load(Ordering::Relaxed)).sum();
         let ponder = main.best_ponder;
         if let Ok(mut r) = result_in.lock() {
             *r = SearchResult {
@@ -2372,7 +2401,7 @@ pub fn spawn_search(
                 ponder,
                 depth: main.completed_depth,
                 score: main.best_value,
-                nodes: main.nodes,
+                nodes: total_nodes,
             };
         }
         if best.is_none() {

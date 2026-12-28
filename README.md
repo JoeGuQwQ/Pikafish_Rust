@@ -5,7 +5,7 @@
 ## 特性
 
 - **棋规与走法**：90 格位棋盘（`u128` 位图）、预计算攻击表、增量 Zobrist、合法着法生成与 make/unmake；完整处理九宫、河界、马腿、象眼、炮架、将帅照面、应将、困毙/将死，以及重复局面、长将/长捉、60 回合与子力不足和棋判定。
-- **NNUE**：支持现有 `pikafish.nnue`（HalfKAv2_hm + FullThreats，16 层栈，LEB128 权重段，`OutputScale=16`）的严格结构校验、自实现 Zstd 解压、DirtyThreats 增量累加器 + Finny 刷新缓存 + 按视角惰性推导、特征变换与稀疏 fc0 融合 AVX2 内核（带标量回退）。
+- **NNUE**：支持现有 `pikafish.nnue`（HalfKAv2_hm + FullThreats，16 层栈，LEB128 权重段，`OutputScale=16`）的严格结构校验、自实现 Zstd 解压、DirtyThreats 增量累加器 + Finny 刷新缓存 + 按视角惰性推导、特征变换与稀疏 fc0/fc1/fc2 融合 AVX-VNNI 内核（无 VNNI 时回退 AVX2/标量，结果一致）。
 - **搜索**：迭代加深 PVS、渴望窗口、置换表（分片互斥、代际老化、`Hash` 可调、`hashfull`）、静态搜索、将军延伸、空着裁剪、后期着法缩减、置换表/杀手/历史/反击着法排序、MultiPV、单线程或 Lazy SMP 多线程（`Threads`）。规则判定先于置换表截断；固定深度/节点单线程结果确定。
 - **UCI 接口**：兼容基线命令与选项默认值，新增 `EvalFile` 以加载同架构的新权重；权重重载是事务性的（搜索中拒绝、失败保留原网络）；无有效权重时仍完成握手并明确拒绝搜索（`bestmove 0000`）；畸形输入只返回 `info string` 错误，不 panic。
 - **架构扩展**：`src/eval/nnue/` 下按架构适配层组织，`ARCHITECTURE_LOADERS` 注册入口按文件内容自动识别网络；`docs/NNUE_ARCHITECTURE.md` 给出当前扩展接口与新架构（含官方 K6H4/2026 格式）接入的最小改动清单与测试要求。
@@ -45,7 +45,7 @@ go depth 12
 | --- | --- | --- | --- |
 | Debug Log File | string | 空 | 将收到的 UCI 命令追加写入日志文件 |
 | NumaPolicy | string | auto | 兼容选项（本实现不绑定 NUMA 节点） |
-| Threads | spin | 1（1..max(1024, 4×CPU)） | 主线程 + Lazy SMP 辅助线程，共享无锁置换表 |
+| Threads | spin | 1（1..max(1024, 4×CPU)） | 主线程 + Lazy SMP 辅助线程，共享无锁置换表；`info` 的 `nodes`/`nps` 为所有线程之和 |
 | Hash | spin | 16（1..33554432） | 置换表大小（MiB） |
 | Clear Hash | button | - | 清空置换表 |
 | Ponder | check | false | 为 `go ponder` 预留加时 |

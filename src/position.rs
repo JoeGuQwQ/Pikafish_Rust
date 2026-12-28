@@ -5,7 +5,7 @@ use std::cell::Cell;
 use crate::attacks::*;
 use crate::bitboard::*;
 use crate::eval::nnue::features::{
-    legacy_mid_encoding_piece, requires_mid_mirror_enc, LEGACY_MID_BALANCE,
+    legacy_mid_encoding_table, requires_mid_mirror_enc, LEGACY_MID_BALANCE,
 };
 use crate::types::*;
 use crate::zobrist;
@@ -328,8 +328,9 @@ impl Position {
         self.by_color_bb[color_of(pc).index()] |= square_bb(s);
         self.piece_count[pc as usize] += 1;
         self.piece_count[make_piece(color_of(pc), 0) as usize] += 1;
-        self.mid_encoding[color_of(pc).index()] =
-            self.mid_encoding[color_of(pc).index()].wrapping_add(legacy_mid_encoding_piece(pc, s));
+        let c = color_of(pc).index();
+        self.mid_encoding[c] =
+            self.mid_encoding[c].wrapping_add(legacy_mid_encoding_table()[pc as usize][s]);
     }
 
     pub fn remove_piece(&mut self, s: usize) {
@@ -341,8 +342,9 @@ impl Position {
         self.board[s] = NO_PIECE;
         self.piece_count[pc as usize] -= 1;
         self.piece_count[make_piece(color_of(pc), 0) as usize] -= 1;
-        self.mid_encoding[color_of(pc).index()] =
-            self.mid_encoding[color_of(pc).index()].wrapping_sub(legacy_mid_encoding_piece(pc, s));
+        let c = color_of(pc).index();
+        self.mid_encoding[c] =
+            self.mid_encoding[c].wrapping_sub(legacy_mid_encoding_table()[pc as usize][s]);
     }
 
     #[inline]
@@ -357,9 +359,10 @@ impl Position {
         self.set_pack_nibble(from, 0);
         self.set_pack_nibble(to, pc);
         let c = color_of(pc).index();
+        let tbl = &legacy_mid_encoding_table()[pc as usize];
         self.mid_encoding[c] = self.mid_encoding[c]
-            .wrapping_sub(legacy_mid_encoding_piece(pc, from))
-            .wrapping_add(legacy_mid_encoding_piece(pc, to));
+            .wrapping_sub(tbl[from])
+            .wrapping_add(tbl[to]);
     }
 
     // ---------- FEN ----------

@@ -9,6 +9,21 @@ use std::sync::OnceLock;
 use crate::eval::nnue::legacy::L1;
 
 #[inline]
+pub fn avxvnni_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
 pub fn avx2_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -300,11 +315,36 @@ unsafe fn transform_perspective_avx2(acc: &[i16; L1], out: &mut [u8; L1], offset
 pub fn dot_u8_i8(input: &[u8], row: &[i8], len: usize) -> i32 {
     #[cfg(target_arch = "x86_64")]
     {
+        if avxvnni_available() {
+            return unsafe { dot_u8_i8_vnni(input, row, len) };
+        }
         if avx2_available() {
             return unsafe { dot_u8_i8_avx2(input, row, len) };
         }
     }
     dot_u8_i8_scalar(input, row, len)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn dot_u8_i8_vnni(input: &[u8], row: &[i8], len: usize) -> i32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let x = _mm256_loadu_si256(input.as_ptr().add(i) as *const __m256i);
+        let w = _mm256_loadu_si256(row.as_ptr().add(i) as *const __m256i);
+        acc = _mm256_dpbusd_avx_epi32(acc, x, w);
+        i += 32;
+    }
+    let mut lanes = [0i32; 8];
+    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+    let mut sum: i32 = lanes.iter().sum();
+    while i < len {
+        sum = sum.wrapping_add((input[i] as i32) * (row[i] as i32));
+        i += 1;
+    }
+    sum
 }
 
 pub fn dot_u8_i8_scalar(input: &[u8], row: &[i8], len: usize) -> i32 {
@@ -710,6 +750,219 @@ pub fn add_psqt_into(dst: &mut [i32; 16], src: &[i32; 16]) {
     }
 }
 
+
+/// Sparse fc0 accumulation using Stockfish-style 4-input chunks and weights laid
+/// out as `[chunk][output][4 inputs]`. `chunks` are chunk indices (input/4).
+pub fn fc0_chunks_avx2(
+    fc0_c: &[i8],
+    transformed: &[u8; L1],
+    chunks: &[u16],
+    out: &mut [i32; 32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avxvnni_available() {
+            unsafe {
+                fc0_chunks_vnni(fc0_c, transformed, chunks, out);
+            }
+            return;
+        }
+        if avx2_available() {
+            unsafe {
+                fc0_chunks_avx2_impl(fc0_c, transformed, chunks, out);
+            }
+            return;
+        }
+    }
+    for &c in chunks {
+        let c = c as usize;
+        let base = c * 128;
+        let t = &transformed[c * 4..c * 4 + 4];
+        for j in 0..32 {
+            let w = &fc0_c[base + j * 4..base + j * 4 + 4];
+            out[j] = out[j].wrapping_add(
+                (t[0] as i32) * (w[0] as i32)
+                    + (t[1] as i32) * (w[1] as i32)
+                    + (t[2] as i32) * (w[2] as i32)
+                    + (t[3] as i32) * (w[3] as i32),
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn fc0_chunks_vnni(
+    fc0_c: &[i8],
+    transformed: &[u8; L1],
+    chunks: &[u16],
+    out: &mut [i32; 32],
+) {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm256_setzero_si256();
+    let mut a1 = _mm256_setzero_si256();
+    let mut a2 = _mm256_setzero_si256();
+    let mut a3 = _mm256_setzero_si256();
+    let wp = fc0_c.as_ptr();
+    for &c in chunks {
+        let ci = c as usize;
+        let x = u32::from_le_bytes([
+            transformed[ci * 4],
+            transformed[ci * 4 + 1],
+            transformed[ci * 4 + 2],
+            transformed[ci * 4 + 3],
+        ]) as i32;
+        let xv = _mm256_set1_epi32(x);
+        let w = wp.add(ci * 128);
+        a0 = _mm256_dpbusd_avx_epi32(a0, xv, _mm256_loadu_si256(w as *const __m256i));
+        a1 = _mm256_dpbusd_avx_epi32(a1, xv, _mm256_loadu_si256(w.add(32) as *const __m256i));
+        a2 = _mm256_dpbusd_avx_epi32(a2, xv, _mm256_loadu_si256(w.add(64) as *const __m256i));
+        a3 = _mm256_dpbusd_avx_epi32(a3, xv, _mm256_loadu_si256(w.add(96) as *const __m256i));
+    }
+    let mut buf = [0i32; 32];
+    _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, a0);
+    _mm256_storeu_si256(buf.as_mut_ptr().add(8) as *mut __m256i, a1);
+    _mm256_storeu_si256(buf.as_mut_ptr().add(16) as *mut __m256i, a2);
+    _mm256_storeu_si256(buf.as_mut_ptr().add(24) as *mut __m256i, a3);
+    for j in 0..32 {
+        out[j] = out[j].wrapping_add(buf[j]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fc0_chunks_avx2_impl(
+    fc0_c: &[i8],
+    transformed: &[u8; L1],
+    chunks: &[u16],
+    out: &mut [i32; 32],
+) {
+    use std::arch::x86_64::*;
+    let ones = _mm256_set1_epi16(1);
+    let mut a0 = _mm256_setzero_si256();
+    let mut a1 = _mm256_setzero_si256();
+    let mut a2 = _mm256_setzero_si256();
+    let mut a3 = _mm256_setzero_si256();
+    let wp = fc0_c.as_ptr();
+    for &c in chunks {
+        let ci = c as usize;
+        let x = u32::from_le_bytes([
+            transformed[ci * 4],
+            transformed[ci * 4 + 1],
+            transformed[ci * 4 + 2],
+            transformed[ci * 4 + 3],
+        ]) as i32;
+        let xv = _mm256_set1_epi32(x);
+        let w = wp.add(ci * 128);
+        let w0 = _mm256_loadu_si256(w as *const __m256i);
+        let w1 = _mm256_loadu_si256(w.add(32) as *const __m256i);
+        let w2 = _mm256_loadu_si256(w.add(64) as *const __m256i);
+        let w3 = _mm256_loadu_si256(w.add(96) as *const __m256i);
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w0), ones));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w1), ones));
+        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w2), ones));
+        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w3), ones));
+    }
+    let mut buf = [0i32; 32];
+    _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, a0);
+    _mm256_storeu_si256(buf.as_mut_ptr().add(8) as *mut __m256i, a1);
+    _mm256_storeu_si256(buf.as_mut_ptr().add(16) as *mut __m256i, a2);
+    _mm256_storeu_si256(buf.as_mut_ptr().add(24) as *mut __m256i, a3);
+    for j in 0..32 {
+        out[j] = out[j].wrapping_add(buf[j]);
+    }
+}
+
+
+/// Runs the post-fc0 part of the legacy architecture: pair activations for
+/// fc0 -> fc1 (64->32) -> pair activations -> fc2 (128->1), returning the raw
+/// `fwd_out` (before the 600*OutputScale scaling). Weights are output-major.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+pub unsafe fn propagate_fc1_fc2_vnni(
+    fc0_out: &[i32; 32],
+    fc1_weights: &[i8],
+    fc1_bias: &[i32; 32],
+    fc2_weights: &[i8],
+    fc2_bias: i32,
+) -> i32 {
+    use std::arch::x86_64::*;
+    // Pair activations of fc0: concat[0..32] = sqr, concat[32..64] = clip.
+    let mut concat = [0u8; 128];
+    for i in 0..32 {
+        let x = fc0_out[i] as i64;
+        concat[i] = (((x * x) >> 21).min(127)) as u8;
+        concat[32 + i] = ((fc0_out[i] >> 7).clamp(0, 127)) as u8;
+    }
+    // fc1: 32 rows x 64 inputs (2 VNNI vectors per row).
+    let mut fc1_out = [0i32; 32];
+    let inp0 = _mm256_loadu_si256(concat.as_ptr() as *const __m256i);
+    let inp1 = _mm256_loadu_si256(concat.as_ptr().add(32) as *const __m256i);
+    for j in 0..32 {
+        let w = fc1_weights.as_ptr().add(j * 64);
+        let w0 = _mm256_loadu_si256(w as *const __m256i);
+        let w1 = _mm256_loadu_si256(w.add(32) as *const __m256i);
+        let mut acc = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), inp0, w0);
+        acc = _mm256_dpbusd_avx_epi32(acc, inp1, w1);
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+        fc1_out[j] = fc1_bias[j].wrapping_add(lanes.iter().sum::<i32>());
+    }
+    // Pair activations of fc1 into concat[64..128].
+    for i in 0..32 {
+        let x = fc1_out[i] as i64;
+        concat[64 + i] = (((x * x) >> 19).min(127)) as u8;
+        concat[96 + i] = ((fc1_out[i] >> 6).clamp(0, 127)) as u8;
+    }
+    // fc2: 1 row x 128 inputs (4 VNNI vectors).
+    let mut acc = _mm256_setzero_si256();
+    for k in 0..4 {
+        let x = _mm256_loadu_si256(concat.as_ptr().add(k * 32) as *const __m256i);
+        let w = _mm256_loadu_si256(fc2_weights.as_ptr().add(k * 32) as *const __m256i);
+        acc = _mm256_dpbusd_avx_epi32(acc, x, w);
+    }
+    let mut lanes = [0i32; 8];
+    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+    let fc2_out = fc2_bias.wrapping_add(lanes.iter().sum::<i32>());
+    let skip_0 = fc0_out[30] - fc0_out[31];
+    fc2_out + skip_0
+}
+
+/// Scalar fallback for `propagate_fc1_fc2_vnni`.
+pub fn propagate_fc1_fc2_scalar(
+    fc0_out: &[i32; 32],
+    fc1_weights: &[i8],
+    fc1_bias: &[i32; 32],
+    fc2_weights: &[i8],
+    fc2_bias: i32,
+) -> i32 {
+    let mut concat = [0u8; 128];
+    for i in 0..32 {
+        let x = fc0_out[i] as i64;
+        concat[i] = (((x * x) >> 21).min(127)) as u8;
+        concat[32 + i] = ((fc0_out[i] >> 7).clamp(0, 127)) as u8;
+    }
+    let mut fc1_out = [0i32; 32];
+    for j in 0..32 {
+        let row = &fc1_weights[j * 64..(j + 1) * 64];
+        let mut sum = fc1_bias[j];
+        for i in 0..64 {
+            sum = sum.wrapping_add((concat[i] as i32) * (row[i] as i32));
+        }
+        fc1_out[j] = sum;
+    }
+    for i in 0..32 {
+        let x = fc1_out[i] as i64;
+        concat[64 + i] = (((x * x) >> 19).min(127)) as u8;
+        concat[96 + i] = ((fc1_out[i] >> 6).clamp(0, 127)) as u8;
+    }
+    let mut sum = fc2_bias;
+    for i in 0..128 {
+        sum = sum.wrapping_add((concat[i] as i32) * (fc2_weights[i] as i32));
+    }
+    sum + (fc0_out[30] - fc0_out[31])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,6 +1010,24 @@ mod tests {
             transform_perspective(&acc, &mut a, perspective);
             transform_perspective_scalar(&acc, &mut b, perspective * (L1 / 2));
             assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn propagate_fc1_fc2_matches_scalar() {
+        let mut seed = 2024u64;
+        let fc0_out: [i32; 32] = std::array::from_fn(|_| ((lcg(&mut seed) % 40000) as i32) - 20000);
+        let fc1_w: Vec<i8> = (0..32 * 64).map(|_| (lcg(&mut seed) % 256) as i8).collect();
+        let fc1_b: [i32; 32] = std::array::from_fn(|_| ((lcg(&mut seed) % 2000) as i32) - 1000);
+        let fc2_w: Vec<i8> = (0..128).map(|_| (lcg(&mut seed) % 256) as i8).collect();
+        let fc2_b = 123i32;
+        let scalar = propagate_fc1_fc2_scalar(&fc0_out, &fc1_w, &fc1_b, &fc2_w, fc2_b);
+        #[cfg(target_arch = "x86_64")]
+        if avxvnni_available() {
+            let vnni = unsafe {
+                propagate_fc1_fc2_vnni(&fc0_out, &fc1_w, &fc1_b, &fc2_w, fc2_b)
+            };
+            assert_eq!(vnni, scalar);
         }
     }
 

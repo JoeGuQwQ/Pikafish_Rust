@@ -184,6 +184,23 @@ impl TranspositionTable {
         ((h >> 32) as usize) & (self.cluster_count - 1)
     }
 
+    /// Prefetches the cluster for `key` into the lowest cache levels.
+    #[inline]
+    pub fn prefetch(&self, key: Key) {
+        let cluster = &self.clusters[self.cluster_of(key)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(cluster as *const Cluster as *const i8);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = cluster;
+        }
+    }
+
     /// Probes the table for `key`. Returns `None` if no entry with the matching
     /// key signature exists.
     pub fn probe(&self, key: Key, ply: i32, rule60: i32) -> Option<TTProbe> {

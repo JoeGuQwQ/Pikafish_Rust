@@ -36,6 +36,12 @@ pub struct SliderMagic {
 pub struct Attacks {
     pub pseudo: [[Bitboard; SQUARE_NB]; PSEUDO_NB],
     pub sliders: Vec<SliderMagic>,
+    /// Knight attacks: per square, 8 (target_bb, leg_bb) pairs; invalid entries are (0, 0).
+    pub knight_tab: [[(Bitboard, Bitboard); 8]; SQUARE_NB],
+    /// Squares from which a knight attacks `sq`: 8 (attacker_bb, leg_bb) pairs.
+    pub knight_from_tab: [[(Bitboard, Bitboard); 8]; SQUARE_NB],
+    /// Bishop attacks: per square, 4 (target_bb, eye_bb) pairs; invalid entries are (0, 0).
+    pub bishop_tab: [[(Bitboard, Bitboard); 4]; SQUARE_NB],
     pub line_bb: [[Bitboard; SQUARE_NB]; SQUARE_NB],
     pub between_bb: [[Bitboard; SQUARE_NB]; SQUARE_NB],
     pub ray_pass_bb: [[Bitboard; SQUARE_NB]; SQUARE_NB],
@@ -301,9 +307,65 @@ fn build_attacks() -> Attacks {
         }
     }
 
+    // Precomputed leaper tables (knight/bishop) with blocking squares.
+    let mut knight_tab = [[(0u128, 0u128); 8]; SQUARE_NB];
+    let mut knight_from_tab = [[(0u128, 0u128); 8]; SQUARE_NB];
+    let mut bishop_tab = [[(0u128, 0u128); 4]; SQUARE_NB];
+    const KNIGHT_STEPS: [(i32, i32); 8] = [
+        (1, 2),
+        (1, -2),
+        (-1, 2),
+        (-1, -2),
+        (2, 1),
+        (2, -1),
+        (-2, 1),
+        (-2, -1),
+    ];
+    for sq in 0..SQUARE_NB {
+        let ff = file_of(sq) as i32;
+        let fr = rank_of(sq) as i32;
+        for (k, &(df, dr)) in KNIGHT_STEPS.iter().enumerate() {
+            let tf = ff + df;
+            let tr = fr + dr;
+            if tf >= 0 && tf < 9 && tr >= 0 && tr < 10 {
+                let to = make_square(tf as usize, tr as usize);
+                let (lf, lr) = if df.abs() == 2 {
+                    (ff + df / 2, fr)
+                } else {
+                    (ff, fr + dr / 2)
+                };
+                let leg = make_square(lf as usize, lr as usize);
+                knight_tab[sq][k] = (square_bb(to), square_bb(leg));
+            }
+            // Reverse: attacker at (ff+df, fr+dr) attacks `sq` with leg adjacent to it.
+            if tf >= 0 && tf < 9 && tr >= 0 && tr < 10 {
+                let from = make_square(tf as usize, tr as usize);
+                let (lf, lr) = if df.abs() == 2 {
+                    (tf - df / 2, tr)
+                } else {
+                    (tf, tr - dr / 2)
+                };
+                let leg = make_square(lf as usize, lr as usize);
+                knight_from_tab[sq][k] = (square_bb(from), square_bb(leg));
+            }
+        }
+        for (k, &(df, dr)) in [(2i32, 2i32), (2, -2), (-2, 2), (-2, -2)].iter().enumerate() {
+            let tf = ff + df;
+            let tr = fr + dr;
+            if tf >= 0 && tf < 9 && tr >= 0 && tr < 10 && (fr <= 4) == (tr <= 4) {
+                let to = make_square(tf as usize, tr as usize);
+                let eye = make_square((ff + df / 2) as usize, (fr + dr / 2) as usize);
+                bishop_tab[sq][k] = (square_bb(to), square_bb(eye));
+            }
+        }
+    }
+
     Attacks {
         pseudo,
         sliders,
+        knight_tab,
+        knight_from_tab,
+        bishop_tab,
         line_bb,
         between_bb,
         ray_pass_bb,
@@ -350,8 +412,8 @@ pub fn attacks_bb(pt: u8, s: usize, occupied: Bitboard) -> Bitboard {
     match pt {
         ROOK => rook_attacks(s, occupied),
         CANNON => cannon_attacks(s, occupied),
-        KNIGHT => lame_leaper_attack_knight(s, occupied),
-        BISHOP => lame_leaper_attack_bishop(s, occupied),
+        KNIGHT => knight_attacks(s, occupied),
+        BISHOP => bishop_attacks(s, occupied),
         _ => {
             let a = attacks();
             match pt {
@@ -365,38 +427,25 @@ pub fn attacks_bb(pt: u8, s: usize, occupied: Bitboard) -> Bitboard {
 
 #[inline(always)]
 pub fn knight_attacks(s: usize, occupied: Bitboard) -> Bitboard {
-    lame_leaper_attack_knight(s, occupied)
+    let tab = &attacks().knight_tab[s];
+    let mut b = 0u128;
+    for &(to, leg) in tab.iter() {
+        if occupied & leg == 0 {
+            b |= to;
+        }
+    }
+    b
 }
 
 /// Squares from which a knight attacks `to` (the horse-leg square is checked
 /// adjacent to the attacking knight, not adjacent to `to`).
+#[inline(always)]
 pub fn knight_to_attacks(to: usize, occupied: Bitboard) -> Bitboard {
-    let tf = file_of(to) as i32;
-    let tr = rank_of(to) as i32;
+    let tab = &attacks().knight_from_tab[to];
     let mut b = 0u128;
-    for (df, dr) in [
-        (1i32, 2i32),
-        (1, -2),
-        (-1, 2),
-        (-1, -2),
-        (2, 1),
-        (2, -1),
-        (-2, 1),
-        (-2, -1),
-    ] {
-        let pf = tf + df;
-        let pr = tr + dr;
-        if !(0..9).contains(&pf) || !(0..10).contains(&pr) {
-            continue;
-        }
-        // Leg square adjacent to the knight (at pf, pr), one step toward `to`.
-        let leg = if df.abs() == 2 {
-            make_square((pf - df / 2) as usize, pr as usize)
-        } else {
-            make_square(pf as usize, (pr - dr / 2) as usize)
-        };
-        if occupied & square_bb(leg) == 0 {
-            b |= square_bb(make_square(pf as usize, pr as usize));
+    for &(from, leg) in tab.iter() {
+        if occupied & leg == 0 {
+            b |= from;
         }
     }
     b
@@ -404,7 +453,14 @@ pub fn knight_to_attacks(to: usize, occupied: Bitboard) -> Bitboard {
 
 #[inline(always)]
 pub fn bishop_attacks(s: usize, occupied: Bitboard) -> Bitboard {
-    lame_leaper_attack_bishop(s, occupied)
+    let tab = &attacks().bishop_tab[s];
+    let mut b = 0u128;
+    for &(to, eye) in tab.iter() {
+        if occupied & eye == 0 {
+            b |= to;
+        }
+    }
+    b
 }
 
 #[inline(always)]

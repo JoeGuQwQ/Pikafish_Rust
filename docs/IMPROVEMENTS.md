@@ -101,15 +101,32 @@
    - `Position` 增量维护 `mid_encoding`。
 8. **完整 UCI 选项集**：补齐官方 Pikafish 2026-09-25 的全部 20 个选项（默认值/范围/枚举值见 README），实现 `Skill Level`（深度限制 + 随机选着）、`UCI_LimitStrength/UCI_Elo`（映射到 Skill Level）、`Repetition Rule`（AllowChase/NoJudgement 等分支）、`Draw Rule`（把和棋映射为某方胜）、`Sixty Move Rule`/`Rule60MaxPly`、`ScoreType`（Elo/PawnValueNormalized/Raw 的 `score cp` 换算）、`bestmove ... ponder ...` 输出；`Move Overhead` 默认值改为 30，`Hash` 最大值 33554432，`Threads` 最大值动态为 `max(1024, 4×逻辑核数)`。
 
+## 4.2.1 多线程 NPS 统计修复（v0.4）
+
+- **问题**：`info` 行的 `nodes`/`nps` 只统计主线程自身节点，辅助线程（Lazy SMP）的节点从未计入，因此即使 `Threads=25` 界面仍显示 ~900k NPS（与单线程相同），容易被误认为线程被锁/未生效。
+- **修复**：引入跨线程共享的每线程原子节点计数器（`shared_nodes: &[AtomicU64]`），每个线程在 `check_time`（每 1024 节点）与主线程输出 `info` 前发布自身计数；`nodes`/`nps` 按官方 Pikafish 语义对所有线程求和。`SearchResult.nodes` 在 join 后汇总。
+- **多样性**：辅助线程按 `thread_id` 轮转根着法顺序（Lazy SMP 分工），并输出官方风格 `info string Using N thread(s)`。
+- **实测（同机，Threads=25）**：起始局面 `go depth 11` 约 761k 节点 / 50ms ≈ **15.2M NPS**；`go depth 13` 约 3.47M 节点 / 247ms ≈ **14.0M NPS**（单线程同深度约 0.95M NPS）。说明线程确实并行工作，此前只是统计口径问题。
+- **仍存在的差距**：朴素 Lazy SMP 在深搜索时辅助线程与主线程同深度同根竞争，时间到深度提升有限（官方 25 线程 depth 13 约 34ms，本实现约 250-300ms）；单线程 NPS 约 0.95M vs 官方约 1.18M。
+
+## 4.2.2 单线程继续优化（v0.4）
+
+- **AVX-VNNI 内核**：运行时检测 `avxvnni`（Intel 11 代+ / 本机 i7-14700KF 支持），`fc0` 采用 4 输入分块布局 `[chunk][32 out][4 in]` 的 `_mm256_dpbusd_avx_epi32` 稀疏内核（`fc0_chunks_vnni`），并在融合内核中直接对 32 字节特征变换结果用 `movemask` 提取非零 4 输入块；`fc1`（64→32）/`fc2`（128→1）也用 VNNI 点积（`propagate_fc1_fc2_vnni`）。无 AVX-VNNI 时回退 AVX2 / 标量，结果逐位一致（150/150 Python 参考一致）。
+- **攻击表预计算**：马/象攻击由逐方向计算改为预计算 `(target, leg/eye)` 表（`knight_tab`/`knight_from_tab`/`bishop_tab`），`knight_attacks`/`knight_to_attacks`/`bishop_attacks` 只做位测试。
+- **`mid_encoding` 查表**：预计算 `legacy_mid_encoding_table()`，`do_move` 中不再逐次计算位运算。
+- **TT 预取**：`do_move` 后预取子局面的 TT 簇（`TranspositionTable::prefetch`）。
+- **实测（单线程，固定 P 核）**：`go depth 11` 从 ~840k 提升到 **~950k NPS**（92ms / 88,201 节点）。
+
 ## 4.3 当前性能状态（诚实对照）
 
 固定到同一 P 核（CPU 0，高优先级）测量，起始局面：
 
 | 引擎 | 搜索 | 节点数 | 时间 | NPS |
 | --- | --- | --- | --- | --- |
-| 本实现（v0.3，含 PV followPV 剪枝修正） | `go depth 11` | 88,201 | ~106–108 ms | **~810k–832k** |
-| 本实现（v0.2，修正前） | `go depth 11` | 54,632 | 64–65 ms | ~840k–854k |
-| 官方 Pikafish 2026-09-25 | `go depth 12` | 33,048 | 28 ms | **~1,180k** |
+| 本实现（v0.4，AVX-VNNI + 预计算表 + TT 预取） | `go depth 11` | 88,201 | 91–93 ms | **~950k–960k** |
+| 本实现（v0.4，Threads=25） | `go depth 11` | 761,544 | 50 ms | **~15.2M** |
+| 官方 Pikafish 2026-09-25（单线程） | `go depth 11` | 17,853 | 15 ms | **~1,190k** |
+| 官方 Pikafish 2026-09-25（Threads=25） | `go depth 13` | 698,204 | 34 ms | **~20.5M** |
 | 本实现首版（优化前） | `go depth 11` | 54,632 | ~330 ms | ~165k–310k |
 
 节点/时间剖析（本实现，depth 11；含少量开发剖析开销）：evaluate 15.4ms（19,891 次，772ns/次）、增量推导 11.5ms（43,144 视角次，267ns/次）、全量刷新 7.5ms（7,257 次，1,040ns/次）、do_move 8.8ms（47,462 次，185ns/次）、TT probe 4.6ms、SEE 3.2ms、走法生成 2.1ms、合法/将军检测 4.0ms、规则判定 1.2ms，其余约 10ms 为着法排序/历史更新/搜索控制。

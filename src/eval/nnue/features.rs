@@ -97,6 +97,23 @@ pub fn index_map(mirror: bool, rotate: bool, s: usize) -> usize {
 // Mid-mirror encoding
 // ---------------------------------------------------------------------------
 
+/// Precomputed legacy mid-mirror encoding for every (piece, square).
+pub fn legacy_mid_encoding_table() -> &'static [[u64; SQUARE_NB]; PIECE_NB] {
+    static TABLE: OnceLock<[[u64; SQUARE_NB]; PIECE_NB]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [[0u64; SQUARE_NB]; PIECE_NB];
+        for pc in 0..PIECE_NB as u8 {
+            if pc == 0 || pc == 8 {
+                continue;
+            }
+            for sq in 0..SQUARE_NB {
+                t[pc as usize][sq] = legacy_mid_encoding_piece(pc, sq);
+            }
+        }
+        t
+    })
+}
+
 #[inline]
 pub fn legacy_mid_encoding_piece(pc: u8, sq: usize) -> u64 {
     let pt = type_of(pc);

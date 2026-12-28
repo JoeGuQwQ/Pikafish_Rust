@@ -92,9 +92,9 @@ const _: () = {
 pub struct LegacyStack {
     /// fc_0 bias (32 outputs).
     pub fc0_bias: [i32; L2],
-    /// fc_0 weights transposed to input-major layout `[input][32 outputs]` (i8),
-    /// used by the sparse AVX2 kernel (32 KB per stack, fits L1/L2).
-    pub fc0_t: Vec<i8>, // L1 * L2
+    /// fc_0 weights in chunk layout `[chunk of 4 inputs][32 outputs][4 inputs]`
+    /// (i8), used by the sparse AVX2/VNNI kernel (32 KB per stack).
+    pub fc0_c: Vec<i8>, // L1 * L2
     /// fc_1: 64 inputs -> 32 outputs, row-major `[out][in]`, each row 64 bytes.
     pub fc1_bias: [i32; L3],
     pub fc1_weights: Vec<i8>, // L3 * (L2 * 2)
@@ -211,10 +211,12 @@ impl LegacyNetwork {
                 *b = r.i32()?;
             }
             let fc0_weights = r.i8_vec(L2 * L1)?;
-            let mut fc0_t = vec![0i8; L1 * L2];
+            let mut fc0_c = vec![0i8; L1 * L2];
             for j in 0..L2 {
                 for i in 0..L1 {
-                    fc0_t[i * L2 + j] = fc0_weights[j * L1 + i];
+                    let c = i / 4;
+                    let k = i % 4;
+                    fc0_c[c * 128 + j * 4 + k] = fc0_weights[j * L1 + i];
                 }
             }
             let mut fc1_bias = [0i32; L3];
@@ -226,7 +228,7 @@ impl LegacyNetwork {
             let fc2_weights = r.i8_vec(L2 * 2 + L3 * 2)?;
             stacks.push(LegacyStack {
                 fc0_bias,
-                fc0_t,
+                fc0_c,
                 fc1_bias,
                 fc1_weights,
                 fc2_bias,
@@ -467,157 +469,93 @@ fn transform_perspective(acc: &[i16; L1], out: &mut [u8; L1], perspective: usize
     simd::transform_perspective(acc, out, perspective);
 }
 
-fn affine(input: &[u8], weights: &[i8], bias: &[i32], inp_dims: usize, out_dims: usize, out: &mut [i32]) {
-    for j in 0..out_dims {
-        let row = &weights[j * inp_dims..(j + 1) * inp_dims];
-        out[j] = bias[j].wrapping_add(simd::dot_u8_i8(input, row, inp_dims));
-    }
-}
 
 impl LegacyStack {
     /// First affine layer using only the non-zero input entries.
-    fn fc0_sparse(&self, transformed: &[u8; L1], nnz: &[u16]) -> [i32; L2] {
+    fn fc0_sparse(&self, transformed: &[u8; L1], chunks: &[u16]) -> [i32; L2] {
         let mut out = self.fc0_bias;
         #[cfg(target_arch = "x86_64")]
         {
-            if simd::avx2_available() && nnz.len() >= 16 {
-                unsafe {
-                    fc0_sparse_avx2(&self.fc0_t, transformed, nnz, &mut out);
-                }
+            if simd::avx2_available() && !chunks.is_empty() {
+                simd::fc0_chunks_avx2(&self.fc0_c, transformed, chunks, &mut out);
                 return out;
             }
         }
-        for &idx in nnz {
-            let i = idx as usize;
-            let x = transformed[i] as i32;
-            if x == 0 {
-                continue;
-            }
-            let base = i * L2;
+        for &c in chunks {
+            let ci = c as usize;
+            let base = ci * 128;
+            let t = &transformed[ci * 4..ci * 4 + 4];
             for j in 0..L2 {
-                out[j] = out[j].wrapping_add(x * self.fc0_t[base + j] as i32);
+                let w = &self.fc0_c[base + j * 4..base + j * 4 + 4];
+                out[j] = out[j].wrapping_add(
+                    (t[0] as i32) * (w[0] as i32)
+                        + (t[1] as i32) * (w[1] as i32)
+                        + (t[2] as i32) * (w[2] as i32)
+                        + (t[3] as i32) * (w[3] as i32),
+                );
             }
         }
         out
     }
 
-    pub fn propagate_sparse(&self, transformed: &[u8; L1], nnz: &[u16]) -> (i32, i32) {
-        let fc0_out = self.fc0_sparse(transformed, nnz);
+    pub fn propagate_sparse(&self, transformed: &[u8; L1], chunks: &[u16]) -> (i32, i32) {
+        let fc0_out = self.fc0_sparse(transformed, chunks);
         self.propagate_from_fc0(&fc0_out)
     }
 
     pub fn propagate(&self, transformed: &[u8; L1]) -> (i32, i32) {
-        // Collect non-zero indices and use the sparse path.
-        let mut nnz = [0u16; L1];
+        // Collect non-zero 4-input chunks and use the sparse path.
+        let mut chunks = [0u16; L1 / 4];
         let mut n = 0usize;
-        for i in 0..L1 {
-            if transformed[i] != 0 {
-                nnz[n] = i as u16;
+        for c in 0..L1 / 4 {
+            if transformed[c * 4] != 0
+                || transformed[c * 4 + 1] != 0
+                || transformed[c * 4 + 2] != 0
+                || transformed[c * 4 + 3] != 0
+            {
+                chunks[n] = c as u16;
                 n += 1;
             }
         }
-        self.propagate_sparse(transformed, &nnz[..n])
+        self.propagate_sparse(transformed, &chunks[..n])
     }
 
     fn propagate_from_fc0(&self, fc0_out: &[i32; L2]) -> (i32, i32) {
-        // pair activations: concat[0..32] = sqr_clipped_relu(fc0), concat[32..64] = clipped_relu(fc0)
-        let mut concat = [0u8; L2 * 2 + L3 * 2];
-        for i in 0..L2 {
-            let sqr =
-                ((fc0_out[i] as i64) * (fc0_out[i] as i64)) >> (2 * (WEIGHT_SCALE_BITS + 1) + 7);
-            concat[i] = sqr.min(127) as u8;
-            let clip = (fc0_out[i] >> (WEIGHT_SCALE_BITS + 1)).clamp(0, 127);
-            concat[L2 + i] = clip as u8;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if simd::avxvnni_available() {
+                let fwd = unsafe {
+                    simd::propagate_fc1_fc2_vnni(
+                        fc0_out,
+                        &self.fc1_weights,
+                        &self.fc1_bias,
+                        &self.fc2_weights,
+                        self.fc2_bias,
+                    )
+                };
+                return (scale_output(fwd), 0);
+            }
         }
-
-        // fc_1: 64 -> 32
-        let mut fc1_out = [0i32; L3];
-        affine(
-            &concat[..L2 * 2],
+        let fwd = simd::propagate_fc1_fc2_scalar(
+            fc0_out,
             &self.fc1_weights,
             &self.fc1_bias,
-            L2 * 2,
-            L3,
-            &mut fc1_out,
-        );
-
-        for i in 0..L3 {
-            let sqr = ((fc1_out[i] as i64) * (fc1_out[i] as i64)) >> (2 * WEIGHT_SCALE_BITS + 7);
-            concat[L2 * 2 + i] = sqr.min(127) as u8;
-            let clip = (fc1_out[i] >> WEIGHT_SCALE_BITS).clamp(0, 127);
-            concat[L2 * 2 + L3 + i] = clip as u8;
-        }
-
-        // fc_2: 128 -> 1
-        let mut fc2_out = [0i32; 1];
-        affine(
-            &concat,
             &self.fc2_weights,
-            std::slice::from_ref(&self.fc2_bias),
-            L2 * 2 + L3 * 2,
-            1,
-            &mut fc2_out,
+            self.fc2_bias,
         );
-
-        let skip_0 = fc0_out[L2 - 2] - fc0_out[L2 - 1];
-        let fwd_out = fc2_out[0] + skip_0;
-
-        let multiplier: i64 = 600 * OUTPUT_SCALE as i64;
-        let denominator: i64 = HIDDEN_ONE_VAL * (1i64 << WEIGHT_SCALE_BITS) * 2;
-        let positional = ((fwd_out as i64 * multiplier) / denominator) as i32;
-        (positional, 0)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn fc0_sparse_avx2(
-    fc0_t: &[i8],
-    transformed: &[u8; L1],
-    nnz: &[u16],
-    out: &mut [i32; L2],
-) {
-    use std::arch::x86_64::*;
-    let mut acc0 = _mm256_setzero_si256();
-    let mut acc1 = _mm256_setzero_si256();
-    let mut acc2 = _mm256_setzero_si256();
-    let mut acc3 = _mm256_setzero_si256();
-    let base_ptr = fc0_t.as_ptr();
-    let n = nnz.len();
-    for k in 0..n {
-        let idx = nnz[k];
-        let i = idx as usize;
-        let x = transformed[i] as i32;
-        if k + 12 < n {
-            let pf = base_ptr.add(nnz[k + 12] as usize * L2);
-            simd::prefetch_line(pf);
-        }
-        if x == 0 {
-            continue;
-        }
-        let xv = _mm256_set1_epi32(x);
-        let w = base_ptr.add(i * L2);
-        let w0 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(w as *const __m128i));
-        let w1 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(w.add(8) as *const __m128i));
-        let w2 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(w.add(16) as *const __m128i));
-        let w3 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(w.add(24) as *const __m128i));
-        acc0 = _mm256_add_epi32(acc0, _mm256_mullo_epi32(w0, xv));
-        acc1 = _mm256_add_epi32(acc1, _mm256_mullo_epi32(w1, xv));
-        acc2 = _mm256_add_epi32(acc2, _mm256_mullo_epi32(w2, xv));
-        acc3 = _mm256_add_epi32(acc3, _mm256_mullo_epi32(w3, xv));
-    }
-    let mut buf = [0i32; L2];
-    _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, acc0);
-    _mm256_storeu_si256(buf.as_mut_ptr().add(8) as *mut __m256i, acc1);
-    _mm256_storeu_si256(buf.as_mut_ptr().add(16) as *mut __m256i, acc2);
-    _mm256_storeu_si256(buf.as_mut_ptr().add(24) as *mut __m256i, acc3);
-    for j in 0..L2 {
-        out[j] = out[j].wrapping_add(buf[j]);
+        (scale_output(fwd), 0)
     }
 }
 
 pub static DERIVE_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static DERIVE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[inline]
+fn scale_output(fwd_out: i32) -> i32 {
+    let multiplier: i64 = 600 * OUTPUT_SCALE as i64;
+    let denominator: i64 = HIDDEN_ONE_VAL * (1i64 << WEIGHT_SCALE_BITS) * 2;
+    ((fwd_out as i64 * multiplier) / denominator) as i32
+}
+
 pub const MAX_ACTIVE_PSQ: usize = 32;
 pub const MAX_ACTIVE_THREAT: usize = 96;
 
@@ -1054,28 +992,28 @@ pub fn evaluate_state(net: &LegacyNetwork, state: &AccState, pos: &Position) -> 
     let psqt = (state.psqt[stm][bucket] - state.psqt[opp][bucket]) / 2;
     #[cfg(target_arch = "x86_64")]
     {
+        if simd::avxvnni_available() {
+            let positional =
+                unsafe { evaluate_state_fused_vnni(net, state, bucket, stm, opp) };
+            return psqt / OUTPUT_SCALE + positional / OUTPUT_SCALE;
+        }
         if simd::avx2_available() {
-            let positional = unsafe {
-                evaluate_state_fused_avx2(net, state, bucket, stm, opp)
-            };
+            let positional =
+                unsafe { evaluate_state_fused_avx2(net, state, bucket, stm, opp) };
             return psqt / OUTPUT_SCALE + positional / OUTPUT_SCALE;
         }
     }
     let mut transformed = [0u8; L1];
-    let mut nnz = [0u16; L1];
-    let mut nnz_len = 0usize;
-    simd::transform_perspective_nnz(&state.acc[stm], &mut transformed, 0, &mut nnz, &mut nnz_len);
-    simd::transform_perspective_nnz(&state.acc[opp], &mut transformed, 1, &mut nnz, &mut nnz_len);
-    let (positional, _) = net.stacks[bucket].propagate_sparse(&transformed, &nnz[..nnz_len]);
+    simd::transform_perspective(&state.acc[stm], &mut transformed, 0);
+    simd::transform_perspective(&state.acc[opp], &mut transformed, 1);
+    let (positional, _) = net.stacks[bucket].propagate(&transformed);
     psqt / OUTPUT_SCALE + positional / OUTPUT_SCALE
 }
 
-/// Fused feature-transform + sparse fc_0 kernel: computes each perspective's
-/// 512 activated bytes in 32-byte chunks and immediately accumulates the
-/// non-zero values into the 32 fc_0 outputs, avoiding intermediate buffers.
+/// Fused feature-transform + sparse fc_0 kernel (AVX-VNNI variant).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn evaluate_state_fused_avx2(
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn evaluate_state_fused_vnni(
     net: &LegacyNetwork,
     state: &AccState,
     bucket: usize,
@@ -1084,14 +1022,14 @@ unsafe fn evaluate_state_fused_avx2(
 ) -> i32 {
     use std::arch::x86_64::*;
     let stack = &net.stacks[bucket];
-    let fc0_t = stack.fc0_t.as_ptr();
+    let fc0_c = stack.fc0_c.as_ptr();
     let zero = _mm256_setzero_si256();
     let maxv = _mm256_set1_epi16(255);
-
     let mut a0 = _mm256_setzero_si256();
     let mut a1 = _mm256_setzero_si256();
     let mut a2 = _mm256_setzero_si256();
     let mut a3 = _mm256_setzero_si256();
+    let mut blk = [0u8; 32];
 
     for (persp_idx, acc_src) in [(0usize, &state.acc[stm]), (1usize, &state.acc[opp])] {
         let offset = 512 * persp_idx;
@@ -1111,50 +1049,108 @@ unsafe fn evaluate_state_fused_avx2(
             let q1 = _mm256_srli_epi16(p1, 9);
             let packed = _mm256_packus_epi16(q0, q1);
             let ordered = _mm256_permute4x64_epi64(packed, 0xD8);
-            // Extract non-zero bytes from the 32-byte result vector.
-            let eq = _mm256_cmpeq_epi8(ordered, zero);
-            let mut nz = !(_mm256_movemask_epi8(eq) as u32);
-            if nz != 0 {
-                let chunks: [u64; 4] = std::mem::transmute(ordered);
-                while nz != 0 {
-                    let b = nz.trailing_zeros() as usize;
-                    let word = chunks[b >> 3];
-                    let x = ((word >> ((b & 7) * 8)) & 0xFF) as i32;
-                    let idx = offset + j + b;
-                    let w = fc0_t.add(idx * L2);
+            let z = _mm256_movemask_epi8(_mm256_cmpeq_epi8(ordered, zero)) as u32;
+            let nz = !z;
+            let mut cmask = (nz | (nz >> 1) | (nz >> 2) | (nz >> 3)) & 0x1111_1111;
+            if cmask != 0 {
+                _mm256_storeu_si256(blk.as_mut_ptr() as *mut __m256i, ordered);
+                let base_chunk = (offset + j) / 4;
+                while cmask != 0 {
+                    let b = cmask.trailing_zeros() as usize;
+                    cmask &= cmask - 1;
+                    let x = u32::from_le_bytes([blk[b], blk[b + 1], blk[b + 2], blk[b + 3]]) as i32;
                     let xv = _mm256_set1_epi32(x);
-                    a0 = _mm256_add_epi32(
-                        a0,
-                        _mm256_mullo_epi32(_mm256_cvtepi8_epi32(_mm_loadl_epi64(w as *const __m128i)), xv),
-                    );
-                    a1 = _mm256_add_epi32(
-                        a1,
-                        _mm256_mullo_epi32(
-                            _mm256_cvtepi8_epi32(_mm_loadl_epi64(w.add(8) as *const __m128i)),
-                            xv,
-                        ),
-                    );
-                    a2 = _mm256_add_epi32(
-                        a2,
-                        _mm256_mullo_epi32(
-                            _mm256_cvtepi8_epi32(_mm_loadl_epi64(w.add(16) as *const __m128i)),
-                            xv,
-                        ),
-                    );
-                    a3 = _mm256_add_epi32(
-                        a3,
-                        _mm256_mullo_epi32(
-                            _mm256_cvtepi8_epi32(_mm_loadl_epi64(w.add(24) as *const __m128i)),
-                            xv,
-                        ),
-                    );
-                    nz &= nz - 1;
+                    let w = fc0_c.add((base_chunk + (b >> 2)) * 128);
+                    a0 = _mm256_dpbusd_avx_epi32(a0, xv, _mm256_loadu_si256(w as *const __m256i));
+                    a1 = _mm256_dpbusd_avx_epi32(a1, xv, _mm256_loadu_si256(w.add(32) as *const __m256i));
+                    a2 = _mm256_dpbusd_avx_epi32(a2, xv, _mm256_loadu_si256(w.add(64) as *const __m256i));
+                    a3 = _mm256_dpbusd_avx_epi32(a3, xv, _mm256_loadu_si256(w.add(96) as *const __m256i));
                 }
             }
             j += 32;
         }
     }
+    finish_fc0(stack, a0, a1, a2, a3)
+}
 
+/// Fused feature-transform + sparse fc_0 kernel (AVX2 fallback).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn evaluate_state_fused_avx2(
+    net: &LegacyNetwork,
+    state: &AccState,
+    bucket: usize,
+    stm: usize,
+    opp: usize,
+) -> i32 {
+    use std::arch::x86_64::*;
+    let stack = &net.stacks[bucket];
+    let fc0_c = stack.fc0_c.as_ptr();
+    let zero = _mm256_setzero_si256();
+    let maxv = _mm256_set1_epi16(255);
+    let ones = _mm256_set1_epi16(1);
+    let mut a0 = _mm256_setzero_si256();
+    let mut a1 = _mm256_setzero_si256();
+    let mut a2 = _mm256_setzero_si256();
+    let mut a3 = _mm256_setzero_si256();
+    let mut blk = [0u8; 32];
+
+    for (persp_idx, acc_src) in [(0usize, &state.acc[stm]), (1usize, &state.acc[opp])] {
+        let offset = 512 * persp_idx;
+        let mut j = 0usize;
+        while j < 512 {
+            let x0 = _mm256_loadu_si256(acc_src.as_ptr().add(j) as *const __m256i);
+            let y0 = _mm256_loadu_si256(acc_src.as_ptr().add(j + 512) as *const __m256i);
+            let x1 = _mm256_loadu_si256(acc_src.as_ptr().add(j + 16) as *const __m256i);
+            let y1 = _mm256_loadu_si256(acc_src.as_ptr().add(j + 16 + 512) as *const __m256i);
+            let x0 = _mm256_min_epi16(_mm256_max_epi16(x0, zero), maxv);
+            let y0 = _mm256_min_epi16(_mm256_max_epi16(y0, zero), maxv);
+            let x1 = _mm256_min_epi16(_mm256_max_epi16(x1, zero), maxv);
+            let y1 = _mm256_min_epi16(_mm256_max_epi16(y1, zero), maxv);
+            let p0 = _mm256_mullo_epi16(x0, y0);
+            let p1 = _mm256_mullo_epi16(x1, y1);
+            let q0 = _mm256_srli_epi16(p0, 9);
+            let q1 = _mm256_srli_epi16(p1, 9);
+            let packed = _mm256_packus_epi16(q0, q1);
+            let ordered = _mm256_permute4x64_epi64(packed, 0xD8);
+            let z = _mm256_movemask_epi8(_mm256_cmpeq_epi8(ordered, zero)) as u32;
+            let nz = !z;
+            let mut cmask = (nz | (nz >> 1) | (nz >> 2) | (nz >> 3)) & 0x1111_1111;
+            if cmask != 0 {
+                _mm256_storeu_si256(blk.as_mut_ptr() as *mut __m256i, ordered);
+                let base_chunk = (offset + j) / 4;
+                while cmask != 0 {
+                    let b = cmask.trailing_zeros() as usize;
+                    cmask &= cmask - 1;
+                    let x = u32::from_le_bytes([blk[b], blk[b + 1], blk[b + 2], blk[b + 3]]) as i32;
+                    let xv = _mm256_set1_epi32(x);
+                    let w = fc0_c.add((base_chunk + (b >> 2)) * 128);
+                    let w0 = _mm256_loadu_si256(w as *const __m256i);
+                    let w1 = _mm256_loadu_si256(w.add(32) as *const __m256i);
+                    let w2 = _mm256_loadu_si256(w.add(64) as *const __m256i);
+                    let w3 = _mm256_loadu_si256(w.add(96) as *const __m256i);
+                    a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w0), ones));
+                    a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w1), ones));
+                    a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w2), ones));
+                    a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w3), ones));
+                }
+            }
+            j += 32;
+        }
+    }
+    finish_fc0(stack, a0, a1, a2, a3)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn finish_fc0(
+    stack: &LegacyStack,
+    a0: std::arch::x86_64::__m256i,
+    a1: std::arch::x86_64::__m256i,
+    a2: std::arch::x86_64::__m256i,
+    a3: std::arch::x86_64::__m256i,
+) -> i32 {
+    use std::arch::x86_64::*;
     let mut fc0_out = [0i32; L2];
     _mm256_storeu_si256(fc0_out.as_mut_ptr() as *mut __m256i, a0);
     _mm256_storeu_si256(fc0_out.as_mut_ptr().add(8) as *mut __m256i, a1);

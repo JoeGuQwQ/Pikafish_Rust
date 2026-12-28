@@ -189,7 +189,12 @@ impl UciEngine {
     fn print_thread_allocation(&self) {
         println!("info string NumaPolicy: {}", self.opts.numa_policy);
         println!(
-            "info string Threads: {} (each thread searches independently with a shared TT)",
+            "info string Using {} thread{}",
+            self.opts.threads,
+            if self.opts.threads == 1 { "" } else { "s" }
+        );
+        println!(
+            "info string Threads: {} (shared lock-free TT, Lazy SMP helpers)",
             self.opts.threads
         );
     }
