@@ -73,15 +73,16 @@ fn decode_backend(v: u8) -> Backend {
 #[cfg(target_arch = "x86_64")]
 fn has_slow_bmi2() -> bool {
     use std::arch::x86_64::{__cpuid, __cpuid_count};
-    let _ = __cpuid_count(0, 0);
-    let leaf0 = __cpuid(0);
+    let (leaf0, leaf1) = unsafe {
+        let _ = __cpuid_count(0, 0);
+        (__cpuid(0), __cpuid(1))
+    };
     let amd = leaf0.ebx == 0x6874_7541
         && leaf0.edx == 0x6974_6E65
         && leaf0.ecx == 0x444D_4163;
     if !amd {
         return false;
     }
-    let leaf1 = __cpuid(1);
     let base = (leaf1.eax >> 8) & 0xf;
     let ext = (leaf1.eax >> 20) & 0xff;
     let family = if base == 0xf { base + ext } else { base };

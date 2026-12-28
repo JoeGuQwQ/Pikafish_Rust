@@ -1193,7 +1193,7 @@ unsafe fn transform_both_avx512(
             let ordered = _mm512_permutexvar_epi64(idx, packed);
             _mm512_storeu_si512(transformed.as_mut_ptr().add(base + j) as *mut __m512i, ordered);
             let mask = _mm512_cmpgt_epi32_mask(ordered, zero) as u16;
-            let bi = (base + j) / 4;
+            let bi = (base + j) / 32;
             bitset[bi] = mask as u8;
             bitset[bi + 1] = (mask >> 8) as u8;
             j += 64;
