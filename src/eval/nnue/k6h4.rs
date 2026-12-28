@@ -536,25 +536,27 @@ const PSQ_BLOCKS: usize = 4;
 /// Per-thread accumulator cache (Finny tables), keyed by
 /// `(PSQ block, king cache class, perspective)`.
 pub struct AccCache {
-    entries: [[[CacheEntry; 2]; CACHE_KING_CLASSES]; PSQ_BLOCKS],
+    // Flat heap-backed storage: 4 blocks * 12 king classes * 2 perspectives.
+    entries: Vec<CacheEntry>,
 }
 
 impl AccCache {
     pub fn new(net: &K6h4Network) -> AccCache {
-        let entry = || CacheEntry {
-            acc: {
-                let mut a = [0i16; L1];
-                a.copy_from_slice(&net.biases);
-                a
-            },
-            pieces: [NO_PIECE; SQUARE_NB],
-            piece_bb: 0,
-        };
-        AccCache {
-            entries: std::array::from_fn(|_| {
-                std::array::from_fn(|_| [entry(), entry()])
-            }),
+        let mut entries = Vec::with_capacity(PSQ_BLOCKS * CACHE_KING_CLASSES * 2);
+        for _ in 0..(PSQ_BLOCKS * CACHE_KING_CLASSES * 2) {
+            let mut acc = [0i16; L1];
+            acc.copy_from_slice(&net.biases);
+            entries.push(CacheEntry {
+                acc,
+                pieces: [NO_PIECE; SQUARE_NB],
+                piece_bb: 0,
+            });
         }
+        AccCache { entries }
+    }
+    #[inline(always)]
+    fn index(block: usize, king_class: usize, perspective: usize) -> usize {
+        (block * CACHE_KING_CLASSES + king_class) * 2 + perspective
     }
 }
 
@@ -625,7 +627,7 @@ fn refresh_perspective_cached_impl(
     if cache_index < 3 && mirror {
         cache_index += 9;
     }
-    let entry = &mut cache.entries[attack_bucket][cache_index][c];
+    let entry = &mut cache.entries[AccCache::index(attack_bucket, cache_index, c)];
 
     // Diff the cached piece placement against the current board.
     const MAX_PSQ: usize = MAX_ACTIVE_PSQ + 4;

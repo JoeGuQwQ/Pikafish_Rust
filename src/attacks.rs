@@ -34,18 +34,20 @@ pub struct SliderMagic {
 }
 
 pub struct Attacks {
-    pub pseudo: [[Bitboard; SQUARE_NB]; PSEUDO_NB],
+    // All large tables are heap-backed Vec rows: building them must not put
+    // hundreds of KiB on the stack (Windows main-thread stacks are only 1 MiB).
+    pub pseudo: Vec<[Bitboard; SQUARE_NB]>,
     pub sliders: Vec<SliderMagic>,
     /// Knight attacks: per square, 8 (target_bb, leg_bb) pairs; invalid entries are (0, 0).
-    pub knight_tab: [[(Bitboard, Bitboard); 8]; SQUARE_NB],
+    pub knight_tab: Vec<[(Bitboard, Bitboard); 8]>,
     /// Squares from which a knight attacks `sq`: 8 (attacker_bb, leg_bb) pairs.
-    pub knight_from_tab: [[(Bitboard, Bitboard); 8]; SQUARE_NB],
+    pub knight_from_tab: Vec<[(Bitboard, Bitboard); 8]>,
     /// Bishop attacks: per square, 4 (target_bb, eye_bb) pairs; invalid entries are (0, 0).
-    pub bishop_tab: [[(Bitboard, Bitboard); 4]; SQUARE_NB],
-    pub line_bb: [[Bitboard; SQUARE_NB]; SQUARE_NB],
-    pub between_bb: [[Bitboard; SQUARE_NB]; SQUARE_NB],
-    pub ray_pass_bb: [[Bitboard; SQUARE_NB]; SQUARE_NB],
-    pub leaper_pass_bb: [[Bitboard; SQUARE_NB]; SQUARE_NB],
+    pub bishop_tab: Vec<[(Bitboard, Bitboard); 4]>,
+    pub line_bb: Vec<[Bitboard; SQUARE_NB]>,
+    pub between_bb: Vec<[Bitboard; SQUARE_NB]>,
+    pub ray_pass_bb: Vec<[Bitboard; SQUARE_NB]>,
+    pub leaper_pass_bb: Vec<[Bitboard; SQUARE_NB]>,
 }
 
 static ATTACKS: OnceLock<Attacks> = OnceLock::new();
@@ -152,7 +154,7 @@ fn lame_leaper_attack_knight(from: usize, occupied: Bitboard) -> Bitboard {
 }
 
 fn build_attacks() -> Attacks {
-    let mut pseudo = [[0u128; SQUARE_NB]; PSEUDO_NB];
+    let mut pseudo = vec![[0u128; SQUARE_NB]; PSEUDO_NB];
 
     for s in 0..SQUARE_NB {
         // Pawn attacks: forward always, sideways after crossing the river.
@@ -264,10 +266,10 @@ fn build_attacks() -> Attacks {
     }
 
     // Geometry tables.
-    let mut line_bb = [[0u128; SQUARE_NB]; SQUARE_NB];
-    let mut between_bb = [[0u128; SQUARE_NB]; SQUARE_NB];
-    let mut ray_pass_bb = [[0u128; SQUARE_NB]; SQUARE_NB];
-    let mut leaper_pass_bb = [[0u128; SQUARE_NB]; SQUARE_NB];
+    let mut line_bb = vec![[0u128; SQUARE_NB]; SQUARE_NB];
+    let mut between_bb = vec![[0u128; SQUARE_NB]; SQUARE_NB];
+    let mut ray_pass_bb = vec![[0u128; SQUARE_NB]; SQUARE_NB];
+    let mut leaper_pass_bb = vec![[0u128; SQUARE_NB]; SQUARE_NB];
 
     for s1 in 0..SQUARE_NB {
         for s2 in 0..SQUARE_NB {
@@ -308,9 +310,9 @@ fn build_attacks() -> Attacks {
     }
 
     // Precomputed leaper tables (knight/bishop) with blocking squares.
-    let mut knight_tab = [[(0u128, 0u128); 8]; SQUARE_NB];
-    let mut knight_from_tab = [[(0u128, 0u128); 8]; SQUARE_NB];
-    let mut bishop_tab = [[(0u128, 0u128); 4]; SQUARE_NB];
+    let mut knight_tab = vec![[(0u128, 0u128); 8]; SQUARE_NB];
+    let mut knight_from_tab = vec![[(0u128, 0u128); 8]; SQUARE_NB];
+    let mut bishop_tab = vec![[(0u128, 0u128); 4]; SQUARE_NB];
     const KNIGHT_STEPS: [(i32, i32); 8] = [
         (1, 2),
         (1, -2),

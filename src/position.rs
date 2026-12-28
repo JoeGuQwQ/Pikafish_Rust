@@ -117,11 +117,11 @@ pub struct Position {
     pub filter: Vec<u8>,
     pub id_board: [i32; 90],
     pub state_idx: usize,
-    pub state_infos: Box<[StateInfo; MAX_HIST]>,
+    pub state_infos: Box<[StateInfo]>,
     /// Lazily computed opponent threats cache, indexed by state_idx.
-    pub threats_cache: Box<[Cell<[Bitboard; 8]>; MAX_HIST]>,
+    pub threats_cache: Box<[Cell<[Bitboard; 8]>]>,
     /// Lazily computed check squares / blockers / pinners, indexed by state_idx.
-    pub extra_cache: Box<[Cell<ExtraBitboards>; MAX_HIST]>,
+    pub extra_cache: Box<[Cell<ExtraBitboards>]>,
     pub rule_settings: RuleSettings,
 }
 
@@ -139,14 +139,15 @@ impl Default for Position {
             filter: vec![0u8; FILTER_SIZE],
             id_board: [0; 90],
             state_idx: 0,
-            state_infos: Box::new([StateInfo::default(); MAX_HIST]),
-            threats_cache: Box::new([const { Cell::new([0u128; 8]) }; MAX_HIST]),
-            extra_cache: Box::new([const { Cell::new(ExtraBitboards {
+            state_infos: vec![StateInfo::default(); MAX_HIST].into_boxed_slice(),
+            threats_cache: vec![Cell::new([0u128; 8]); MAX_HIST].into_boxed_slice(),
+            extra_cache: vec![Cell::new(ExtraBitboards {
                 blockers_for_king: [0; 2],
                 pinners: [0; 2],
                 check_squares: [0; 8],
                 valid: false,
-            }) }; MAX_HIST]),
+            }); MAX_HIST]
+            .into_boxed_slice(),
             rule_settings: RuleSettings::default(),
         }
     }
@@ -1739,7 +1740,7 @@ impl Position {
     }
 }
 
-fn state_prev(infos: &[StateInfo; MAX_HIST], base: usize, d: i32) -> StateInfo {
+fn state_prev(infos: &[StateInfo], base: usize, d: i32) -> StateInfo {
     infos[((base as i32 - d).rem_euclid(MAX_HIST as i32)) as usize]
 }
 
@@ -1958,13 +1959,14 @@ impl Position {
             id_board: self.id_board,
             state_idx: self.state_idx,
             state_infos: self.state_infos.clone(),
-            threats_cache: Box::new([const { Cell::new([0u128; 8]) }; MAX_HIST]),
-            extra_cache: Box::new([const { Cell::new(ExtraBitboards {
+            threats_cache: vec![Cell::new([0u128; 8]); MAX_HIST].into_boxed_slice(),
+            extra_cache: vec![Cell::new(ExtraBitboards {
                 blockers_for_king: [0; 2],
                 pinners: [0; 2],
                 check_squares: [0; 8],
                 valid: false,
-            }) }; MAX_HIST]),
+            }); MAX_HIST]
+            .into_boxed_slice(),
             rule_settings: self.rule_settings,
         }
     }
