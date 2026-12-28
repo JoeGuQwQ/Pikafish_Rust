@@ -1658,7 +1658,7 @@ unsafe fn evaluate_state_fused_neon_dot(
                 let w = fc0_c.add((base_chunk + c) * 128);
                 for g in 0..8 {
                     let wv = vld1q_s8(w.add(g * 16));
-                    a[g] = vdotq_s32(a[g], xv, wv);
+                    a[g] = simd::dot_i8x16_s32(a[g], xv, wv);
                 }
             }
             j += 16;

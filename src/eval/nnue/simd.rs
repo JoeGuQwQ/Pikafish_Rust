@@ -68,6 +68,24 @@ fn decode_backend(v: u8) -> Backend {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub unsafe fn dot_i8x16_s32(
+    acc: std::arch::aarch64::int32x4_t,
+    a: std::arch::aarch64::int8x16_t,
+    b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    use std::arch::aarch64::*;
+    let alo = vmovl_s8(vget_low_s8(a));
+    let blo = vmovl_s8(vget_low_s8(b));
+    let ahi = vmovl_s8(vget_high_s8(a));
+    let bhi = vmovl_s8(vget_high_s8(b));
+    let plo = vmulq_s16(alo, blo);
+    let phi = vmulq_s16(ahi, bhi);
+    let sums = vpaddq_s32(vpaddlq_s16(plo), vpaddlq_s16(phi));
+    vaddq_s32(acc, sums)
+}
+
 /// AMD Excavator (family 15h) and Zen/Zen+/Zen2 (family 17h) implement
 /// pdep/pext via microcode; the reference universal build avoids BMI2 there.
 #[cfg(target_arch = "x86_64")]
@@ -2874,7 +2892,7 @@ unsafe fn fc0_chunks_neon_dot(
         let w = wp.add(ci * 128);
         for g in 0..8 {
             let wv = vld1q_s8(w.add(g * 16));
-            acc[g] = vdotq_s32(acc[g], xv, wv);
+            acc[g] = dot_i8x16_s32(acc[g], xv, wv);
         }
     }
     let mut buf = [0i32; 32];
@@ -2961,7 +2979,7 @@ unsafe fn propagate_fc1_fc2_neon_dot(
         let mut acc = vdupq_n_s32(0);
         for k in 0..4 {
             let wv = vld1q_s8(w.add(k * 16));
-            acc = vdotq_s32(acc, inp[k], wv);
+            acc = dot_i8x16_s32(acc, inp[k], wv);
         }
         fc1_out[j] = fc1_bias[j].wrapping_add(vaddvq_s32(acc));
     }
@@ -2974,7 +2992,7 @@ unsafe fn propagate_fc1_fc2_neon_dot(
     for k in 0..8 {
         let x = vld1q_s8(concat.as_ptr().add(k * 16) as *const i8);
         let w = vld1q_s8(fc2_weights.as_ptr().add(k * 16));
-        acc = vdotq_s32(acc, x, w);
+        acc = dot_i8x16_s32(acc, x, w);
     }
     let fc2_out = fc2_bias.wrapping_add(vaddvq_s32(acc));
     fc2_out + (fc0_out[30] - fc0_out[31])
