@@ -33,8 +33,51 @@ pub const STAGE_QSEARCH: u8 = 5;
 pub const STAGE_EVASION: u8 = 6;
 pub const STAGE_PROBCUT: u8 = 7;
 
+/// Only the prefix populated by scoring is ever exposed as ExtMove values.
+/// Each picker owns its storage, including same-ply singular re-entry.
+pub struct ScoredMoves {
+    slots: [std::mem::MaybeUninit<ExtMove>; MAX_MOVES_USIZE],
+    len: usize,
+}
+
+impl ScoredMoves {
+    #[inline(always)]
+    fn empty() -> Self {
+        Self { slots: [std::mem::MaybeUninit::uninit(); MAX_MOVES_USIZE], len: 0 }
+    }
+
+    #[inline(always)]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        assert!(len <= self.len);
+        self.len = len;
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, item: ExtMove) {
+        self.slots[self.len].write(item);
+        self.len += 1;
+    }
+}
+
+impl std::ops::Deref for ScoredMoves {
+    type Target = [ExtMove];
+    #[inline(always)]
+    fn deref(&self) -> &[ExtMove] {
+        // SAFETY: push initializes before incrementing, truncate only shrinks.
+        unsafe { std::slice::from_raw_parts(self.slots.as_ptr().cast(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for ScoredMoves {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [ExtMove] {
+        // SAFETY: same initialized prefix, exclusively borrowed for this slice.
+        unsafe { std::slice::from_raw_parts_mut(self.slots.as_mut_ptr().cast(), self.len) }
+    }
+}
+
 pub struct MovePicker {
-    pub moves: [ExtMove; MAX_MOVES_USIZE],
+    pub moves: ScoredMoves,
     pub cur: usize,
     pub end_cur: usize,
     pub end_bad_moves: usize,
@@ -51,7 +94,7 @@ pub struct MovePicker {
 impl MovePicker {
     fn blank(tt_move: Move, depth: i32, ply: usize) -> MovePicker {
         MovePicker {
-            moves: [ExtMove::new(Move::NONE, 0); MAX_MOVES_USIZE],
+            moves: ScoredMoves::empty(),
             cur: 0,
             end_cur: 0,
             end_bad_moves: 0,

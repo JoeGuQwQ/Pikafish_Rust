@@ -1,7 +1,7 @@
 //! Precomputed attack tables for Xiangqi (90 squares, u128 bitboards).
 //!
 //! Rook/cannon attacks use split rank/file lookup tables (no PEXT required).
-//! Bishop/knight attacks use the "lame leaper" blocking rules directly.
+//! Bishop/knight attacks use a four-bit index of blocked eyes or legs.
 
 use std::sync::OnceLock;
 
@@ -44,6 +44,9 @@ pub struct Attacks {
     pub knight_from_tab: Vec<[(Bitboard, Bitboard); 8]>,
     /// Bishop attacks: per square, 4 (target_bb, eye_bb) pairs; invalid entries are (0, 0).
     pub bishop_tab: Vec<[(Bitboard, Bitboard); 4]>,
+    knight_moves: Vec<[Bitboard; 16]>,
+    knight_sources: Vec<[Bitboard; 16]>,
+    bishop_moves: Vec<[Bitboard; 16]>,
     pub line_bb: Vec<[Bitboard; SQUARE_NB]>,
     pub between_bb: Vec<[Bitboard; SQUARE_NB]>,
     pub ray_pass_bb: Vec<[Bitboard; SQUARE_NB]>,
@@ -365,6 +368,9 @@ fn build_attacks() -> Attacks {
     Attacks {
         pseudo,
         sliders,
+        knight_moves: leaper_table(&knight_tab, false),
+        knight_sources: leaper_table(&knight_from_tab, true),
+        bishop_moves: leaper_table(&bishop_tab, true),
         knight_tab,
         knight_from_tab,
         bishop_tab,
@@ -373,6 +379,50 @@ fn build_attacks() -> Attacks {
         ray_pass_bb,
         leaper_pass_bb,
     }
+}
+
+// Relative to the origin, a horse leg is at ±1 or ±9, and an elephant
+// eye or reverse horse leg at ±8 or ±10. Move that window down to bit 0;
+// the multiply maps its four bits bijectively to the top nibble. Off-board
+// neighbors may alias a board square, but their targets are always empty.
+#[inline(always)]
+fn leaper_index(sq: usize, occupied: Bitboard, diagonal: bool) -> usize {
+    let (shift, mask, magic) = if diagonal {
+        (10, 0x0014_0005, 0x2000_0400)
+    } else {
+        (9, 0x0004_0501, 0x8044_0800)
+    };
+    let window = ((occupied << shift) >> sq) as u32;
+    ((window & mask).wrapping_mul(magic) >> 28) as usize
+}
+
+fn leaper_table<const N: usize>(
+    steps: &[[(Bitboard, Bitboard); N]],
+    diagonal: bool,
+) -> Vec<[Bitboard; 16]> {
+    let mut table = vec![[0; 16]; SQUARE_NB];
+    for (sq, row) in steps.iter().enumerate() {
+        // Include wrapped neighbors on the edge so every reachable index
+        // is populated, even when some of the associated moves are invalid.
+        let offsets = if diagonal { [-10, -8, 8, 10] } else { [-9, -1, 1, 9] };
+        for bits in 0..16 {
+            let mut subset = 0u128;
+            for (i, offset) in offsets.iter().enumerate() {
+                let blocker = sq as i32 + offset;
+                if bits & (1 << i) != 0 && (0..SQUARE_NB as i32).contains(&blocker) {
+                    subset |= square_bb(blocker as usize);
+                }
+            }
+            let mut result = 0;
+            for &(target, leg) in row {
+                if subset & leg == 0 {
+                    result |= target;
+                }
+            }
+            table[sq][leaper_index(sq, subset, diagonal)] = result;
+        }
+    }
+    table
 }
 
 // ---------------------------------------------------------------------------
@@ -429,40 +479,46 @@ pub fn attacks_bb(pt: u8, s: usize, occupied: Bitboard) -> Bitboard {
 
 #[inline(always)]
 pub fn knight_attacks(s: usize, occupied: Bitboard) -> Bitboard {
-    let tab = &attacks().knight_tab[s];
-    let mut b = 0u128;
-    for &(to, leg) in tab.iter() {
-        if occupied & leg == 0 {
-            b |= to;
-        }
-    }
-    b
+    attacks().knight_moves[s][leaper_index(s, occupied, false)]
 }
 
 /// Squares from which a knight attacks `to` (the horse-leg square is checked
 /// adjacent to the attacking knight, not adjacent to `to`).
 #[inline(always)]
 pub fn knight_to_attacks(to: usize, occupied: Bitboard) -> Bitboard {
-    let tab = &attacks().knight_from_tab[to];
-    let mut b = 0u128;
-    for &(from, leg) in tab.iter() {
-        if occupied & leg == 0 {
-            b |= from;
-        }
-    }
-    b
+    attacks().knight_sources[to][leaper_index(to, occupied, true)]
 }
 
 #[inline(always)]
 pub fn bishop_attacks(s: usize, occupied: Bitboard) -> Bitboard {
-    let tab = &attacks().bishop_tab[s];
-    let mut b = 0u128;
-    for &(to, eye) in tab.iter() {
-        if occupied & eye == 0 {
-            b |= to;
+    attacks().bishop_moves[s][leaper_index(s, occupied, true)]
+}
+
+#[test]
+fn leaper_lookups_match_direct_steps() {
+    let tables = attacks();
+    for sq in 0..SQUARE_NB {
+        for (steps, lookup) in [
+            (&tables.knight_tab[sq][..], knight_attacks as fn(usize, Bitboard) -> Bitboard),
+            (&tables.knight_from_tab[sq][..], knight_to_attacks),
+            (&tables.bishop_tab[sq][..], bishop_attacks),
+        ] {
+            let mask = steps.iter().fold(0, |m, &(_, leg)| m | leg);
+            let mut subset = 0u128;
+            loop {
+                let expected = steps.iter().fold(0, |a, &(to, leg)| {
+                    if subset & leg == 0 { a | to } else { a }
+                });
+                assert_eq!(lookup(sq, subset), expected, "square {sq}");
+                let noise = ((1u128 << SQUARE_NB) - 1) & !mask;
+                assert_eq!(lookup(sq, subset | noise), expected, "edge square {sq}");
+                subset = subset.wrapping_sub(mask) & mask;
+                if subset == 0 {
+                    break;
+                }
+            }
         }
     }
-    b
 }
 
 #[inline(always)]

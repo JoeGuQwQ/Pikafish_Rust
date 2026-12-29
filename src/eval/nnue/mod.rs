@@ -216,6 +216,18 @@ impl Network {
         }
     }
 
+    #[inline]
+    pub(crate) fn derive_both_into(
+        &self,
+        parent: &k6h4::AccState,
+        dirties: &crate::types::Dirties,
+        out: &mut k6h4::AccState,
+    ) {
+        match &self.kind {
+            NetworkKind::K6h4(net) => k6h4::derive_both_into(net, parent, dirties, out),
+        }
+    }
+
     pub fn derive_perspective_into(
         &self,
         parent: &k6h4::AccState,
@@ -271,6 +283,13 @@ impl Network {
     }
 
     /// Raw NNUE evaluation (internal units, side to move perspective).
+    #[inline(always)]
+    pub(crate) fn evaluate_with(&self, backend: simd::Backend, state: &k6h4::AccState, pos: &Position) -> Value {
+        match &self.kind {
+            NetworkKind::K6h4(net) => k6h4::evaluate_with(backend, net, state, pos),
+        }
+    }
+
     pub fn evaluate_state(&self, state: &k6h4::AccState, pos: &Position) -> Value {
         match &self.kind {
             NetworkKind::K6h4(net) => k6h4::evaluate_state(net, state, pos),

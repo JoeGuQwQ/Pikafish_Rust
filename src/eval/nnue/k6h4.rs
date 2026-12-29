@@ -84,19 +84,88 @@ const _: () = {
     assert!(NETWORK_HASH == 0xcaca_41c8);
 };
 
+// Weight rows are multiples of one cache line. Store whole lines so the
+// allocator preserves alignment on every platform and on network clones.
+#[derive(Clone)]
+#[repr(C, align(64))]
+struct WeightLine([i8; 64]);
+
+#[derive(Clone)]
+pub struct AlignedWeights(Vec<WeightLine>);
+
+impl AlignedWeights {
+    fn from_bytes(data: &[u8]) -> Self {
+        assert_eq!(data.len() % 64, 0);
+        let lines = data.chunks_exact(64).map(|chunk| {
+            let bytes: &[u8; 64] = chunk.try_into().unwrap();
+            WeightLine(bytes.map(|v| v as i8))
+        });
+        Self(lines.collect())
+    }
+}
+
+impl std::ops::Deref for AlignedWeights {
+    type Target = [i8];
+
+    fn deref(&self) -> &[i8] {
+        const _: () = assert!(std::mem::size_of::<WeightLine>() == 64);
+        // SAFETY: each repr(C) line contains exactly 64 initialized i8s,
+        // without padding. The slice borrows the same contiguous allocation.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 64) }
+    }
+}
+
 #[derive(Clone)]
 pub struct Stack {
     /// fc_0 bias (32 outputs).
     pub fc0_bias: [i32; L2],
     /// fc_0 weights in chunk layout `[chunk of 4 inputs][32 outputs][4 inputs]`
     /// (i8), used by the sparse AVX2/VNNI kernel (32 KB per stack).
-    pub fc0_c: Vec<i8>, // L1 * L2
+    pub fc0_c: AlignedWeights, // L1 * L2
     /// fc_1: 64 inputs -> 32 outputs, row-major `[out][in]`, each row 64 bytes.
     pub fc1_bias: [i32; L3],
     pub fc1_weights: Vec<i8>, // L3 * (L2 * 2)
+    #[cfg(target_arch = "x86_64")]
+    fc1_chunks: AlignedWeights, // [16 input groups][32 outputs][4 bytes]
     /// fc_2: 128 inputs -> 1 output.
     pub fc2_bias: i32,
     pub fc2_weights: Vec<i8>, // L2 * 2 + L3 * 2
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pack_fc1(weights: &[i8]) -> AlignedWeights {
+    let mut bytes = [0u8; L3 * (L2 * 2)];
+    for (j, row) in weights.chunks_exact(2 * L2).enumerate() {
+        for (i, &w) in row.iter().enumerate() {
+            bytes[(i / 4 * L3 + j) * 4 + i % 4] = w as u8;
+        }
+    }
+    AlignedWeights::from_bytes(&bytes)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn packed_dense_layers_match_scalar() {
+    if !simd::avxvnni_available() {
+        return;
+    }
+    let mut seed = 0xA5A5_5A5Au32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as i32
+    };
+    let weights: [i8; 2048] = std::array::from_fn(|_| (next() >> 24) as i8);
+    let packed = pack_fc1(&weights);
+    let last: [i8; 128] = std::array::from_fn(|_| (next() >> 24) as i8);
+    for i in 0..512 {
+        let mut x = std::array::from_fn(|_| next() >> 15);
+        let biases = std::array::from_fn(|_| next() >> 16);
+        x[i % 30] = [i32::MIN, i32::MAX, -32769, 32768, 16383, 8192][i % 6];
+        let expected = simd::propagate_fc1_fc2_scalar(&x, &weights, &biases, &last, 17);
+        // SAFETY: AVX2 and AVX-VNNI were detected above.
+        let actual = unsafe { simd::propagate_packed_vnni(&x, &packed, &biases, &last, 17) };
+        assert_eq!(actual, expected, "dense input {i}");
+    }
 }
 
 impl Stack {
@@ -183,8 +252,8 @@ pub fn try_load(
 #[derive(Clone)]
 pub struct K6h4Network {
     pub biases: Vec<i16>,              // L1
-    pub weights: Vec<i8>,              // PSQ_DIMENSIONS * L1 (K6H4 blocks)
-    pub threat_weights: Vec<i8>,       // THREAT_DIMENSIONS * L1
+    pub weights: AlignedWeights,        // PSQ_DIMENSIONS * L1 (K6H4 blocks)
+    pub threat_weights: AlignedWeights, // THREAT_DIMENSIONS * L1
     pub stacks: Vec<Stack>,            // storedLayerStacks (<= 32)
     pub layer_stack_index: [u8; RAW_LAYER_STACKS],
 }
@@ -284,8 +353,8 @@ impl K6h4Network {
         for _ in 0..L1 {
             biases.push(r.i16()?);
         }
-        let threat_weights = r.i8_vec(THREAT_WEIGHT_SIZE)?;
-        let weights = r.i8_vec(WEIGHT_ARRAY_SIZE)?;
+        let threat_weights = r.aligned_weights(THREAT_WEIGHT_SIZE)?;
+        let weights = r.aligned_weights(WEIGHT_ARRAY_SIZE)?;
 
         // Layer stacks.
         let mut stacks = Vec::with_capacity(stored);
@@ -302,12 +371,12 @@ impl K6h4Network {
                 *b = r.i32()?;
             }
             let fc0_weights = r.i8_vec(L2 * L1)?;
-            let mut fc0_c = vec![0i8; L1 * L2];
+            let mut fc0_c = vec![0u8; L1 * L2];
             for j in 0..L2 {
                 for i in 0..L1 {
                     let c = i / 4;
                     let k = i % 4;
-                    fc0_c[c * 128 + j * 4 + k] = fc0_weights[j * L1 + i];
+                    fc0_c[c * 128 + j * 4 + k] = fc0_weights[j * L1 + i] as u8;
                 }
             }
             let mut fc1_bias = [0i32; L3];
@@ -319,8 +388,10 @@ impl K6h4Network {
             let fc2_weights = r.i8_vec(L2 * 2 + L3 * 2)?;
             stacks.push(Stack {
                 fc0_bias,
-                fc0_c,
+                fc0_c: AlignedWeights::from_bytes(&fc0_c),
                 fc1_bias,
+                #[cfg(target_arch = "x86_64")]
+                fc1_chunks: pack_fc1(&fc1_weights),
                 fc1_weights,
                 fc2_bias,
                 fc2_weights,
@@ -418,6 +489,11 @@ impl<'a> Reader<'a> {
     fn i32(&mut self) -> Result<i32, NetError> {
         Ok(self.u32()? as i32)
     }
+    fn aligned_weights(&mut self, n: usize) -> Result<AlignedWeights, NetError> {
+        let start = self.pos;
+        self.skip(n)?;
+        Ok(AlignedWeights::from_bytes(&self.data[start..self.pos]))
+    }
     fn i8_vec(&mut self, n: usize) -> Result<Vec<i8>, NetError> {
         if self.remaining() < n {
             return net_err(format!(
@@ -440,7 +516,6 @@ impl<'a> Reader<'a> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-#[inline]
 fn scale_output(fwd_out: i32) -> i32 {
     let multiplier: i64 = 600 * OUTPUT_SCALE as i64;
     let denominator: i64 = HIDDEN_ONE_VAL * (1i64 << WEIGHT_SCALE_BITS) * 2;
@@ -453,6 +528,7 @@ pub const MAX_ACTIVE_THREAT: usize = 96;
 /// Per-perspective accumulator state: 1024 int16 lanes plus the PSQ feature
 /// bucket parameters used to derive it.
 #[derive(Clone)]
+#[repr(C, align(64))]
 pub struct AccState {
     pub acc: [[i16; L1]; 2],
     /// Attack bucket (0..3), i.e. K6H4 PSQ block.
@@ -512,6 +588,7 @@ fn refresh_perspective_full(out: &mut AccState, net: &K6h4Network, pos: &Positio
 /// One Finny-cache entry: PSQ-only accumulation and the piece placement it was
 /// built for.
 #[derive(Clone)]
+#[repr(C, align(64))]
 struct CacheEntry {
     acc: [i16; L1],
     pieces: [u8; SQUARE_NB],
@@ -535,6 +612,7 @@ const PSQ_BLOCKS: usize = 4;
 
 /// Per-thread accumulator cache (Finny tables), keyed by
 /// `(PSQ block, king cache class, perspective)`.
+#[derive(Default)]
 pub struct AccCache {
     // Flat heap-backed storage: 4 blocks * 12 king classes * 2 perspectives.
     entries: Vec<CacheEntry>,
@@ -609,6 +687,48 @@ impl DeltaRows {
     }
 }
 
+/// Compare all piece codes, not just occupancy: a capture changes the
+/// destination's code even though the square stays occupied.
+#[inline]
+fn changed_squares(old: &[u8; SQUARE_NB], new: &[u8; SQUARE_NB]) -> Bitboard {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let mut bits = 0;
+        // SSE2 is baseline on x86-64. The last load overlaps the preceding
+        // one; OR combines duplicate bits without reading past the board.
+        for i in [0, 16, 32, 48, 64, SQUARE_NB - 16] {
+            // SAFETY: both arrays have 90 bytes; each unaligned load is in bounds.
+            let equal = unsafe {
+                let a = _mm_loadu_si128(old.as_ptr().add(i).cast());
+                let b = _mm_loadu_si128(new.as_ptr().add(i).cast());
+                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b))
+            };
+            bits |= (!equal as u16 as Bitboard) << i;
+        }
+        bits
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        old.iter().zip(new).enumerate().fold(0, |bits, (sq, (a, b))| {
+            bits | (Bitboard::from(a != b) << sq)
+        })
+    }
+}
+
+#[test]
+fn changed_squares_covers_every_board_byte() {
+    let old = [1; SQUARE_NB];
+    let mut new = old;
+    assert_eq!(changed_squares(&old, &new), 0);
+    for sq in 0..SQUARE_NB {
+        new[sq] = 2;
+        assert_eq!(changed_squares(&old, &new), 1u128 << sq);
+        new[sq] = 1;
+    }
+    assert_eq!(changed_squares(&old, &[0; SQUARE_NB]), (1u128 << SQUARE_NB) - 1);
+}
+
 fn refresh_perspective_cached_impl(
     out: &mut AccState,
     net: &K6h4Network,
@@ -638,30 +758,25 @@ fn refresh_perspective_cached_impl(
     let mut n_add = 0usize;
     let mut n_sub = 0usize;
     let w_ptr = net.weights.as_ptr();
-    let changed = entry.pieces != pos.board;
-    if changed {
-        for sq in 0..SQUARE_NB {
-            let old_pc = entry.pieces[sq];
-            let new_pc = pos.board[sq];
-            if old_pc == new_pc {
-                continue;
-            }
-            if old_pc != NO_PIECE {
-                let idx =
-                    k6h4_make_index(perspective, sq, old_pc, attack_bucket, king_bucket, mirror);
-                if n_sub < MAX_PSQ {
-                    psq_sub[n_sub].write(unsafe { w_ptr.add(idx * L1) });
-                    n_sub += 1;
-                }
-            }
-            if new_pc != NO_PIECE {
-                let idx =
-                    k6h4_make_index(perspective, sq, new_pc, attack_bucket, king_bucket, mirror);
-                if n_add < MAX_PSQ {
-                    psq_add[n_add].write(unsafe { w_ptr.add(idx * L1) });
-                    n_add += 1;
-                }
-            }
+    let changed = changed_squares(&entry.pieces, &pos.board);
+    if changed != 0 {
+        let mut removed = changed & entry.piece_bb;
+        while removed != 0 {
+            let sq = pop_lsb(&mut removed);
+            let idx = k6h4_make_index(
+                perspective, sq, entry.pieces[sq], attack_bucket, king_bucket, mirror,
+            );
+            psq_sub[n_sub].write(unsafe { w_ptr.add(idx * L1) });
+            n_sub += 1;
+        }
+        let mut added = changed & pos.pieces();
+        while added != 0 {
+            let sq = pop_lsb(&mut added);
+            let idx = k6h4_make_index(
+                perspective, sq, pos.board[sq], attack_bucket, king_bucket, mirror,
+            );
+            psq_add[n_add].write(unsafe { w_ptr.add(idx * L1) });
+            n_add += 1;
         }
         let psq_adds =
             unsafe { std::slice::from_raw_parts(psq_add.as_ptr() as *const *const i8, n_add) };
@@ -709,15 +824,14 @@ pub fn derive_full(net: &K6h4Network, pos: &Position) -> AccState {
     out
 }
 
-/// Derives a single perspective incrementally from the parent state without
-/// any refresh (the caller guarantees `requires_refresh[c]` is false).
-pub fn derive_perspective_into(
+#[inline(always)]
+fn forward_psq_rows(
     net: &K6h4Network,
     parent: &AccState,
     dirties: &Dirties,
-    _pos: &Position,
     c: usize,
     out: &mut AccState,
+    rows: &mut DeltaRows,
 ) {
     let perspective = if c == 0 { Color::White } else { Color::Black };
     let attack_bucket = parent.attack_bucket[c] as usize;
@@ -726,7 +840,6 @@ pub fn derive_perspective_into(
     out.attack_bucket[c] = parent.attack_bucket[c];
     out.bucket[c] = king_bucket;
     out.mirror[c] = mirror;
-    let mut rows = DeltaRows::new();
     let dp = &dirties.dirty_piece;
     let w_ptr = net.weights.as_ptr();
     let sub_from = k6h4_make_index(perspective, dp.from, dp.pc, attack_bucket, king_bucket, mirror);
@@ -744,6 +857,60 @@ pub fn derive_perspective_into(
         );
         rows.push_sub(unsafe { w_ptr.add(rem * L1) });
     }
+}
+
+/// Both parent sides must be computed and neither side may need a refresh.
+pub(crate) fn derive_both_into(
+    net: &K6h4Network,
+    parent: &AccState,
+    dirties: &Dirties,
+    out: &mut AccState,
+) {
+    debug_assert_eq!(dirties.dirty_piece.requires_refresh, [false; 2]);
+    let mut lists = [DeltaRows::new(), DeltaRows::new()];
+    for (c, rows) in lists.iter_mut().enumerate() {
+        forward_psq_rows(net, parent, dirties, c, out, rows);
+    }
+    let weights = net.threat_weights.as_ptr();
+    for &d in &dirties.dirty_threats.data[..dirties.dirty_threats.len] {
+        let attacker = dirty_pc(d);
+        let from = dirty_pc_sq(d);
+        let to = dirty_threatened_sq(d);
+        let target = dirty_threatened_pc(d);
+        for (c, side) in [Color::White, Color::Black].into_iter().enumerate() {
+            let idx = threat_make_index(side, attacker, from, to, target, parent.mirror[c]) as usize;
+            if idx < THREAT_DIMENSIONS {
+                // The loader validates a full L1-byte row for every valid index.
+                let row = unsafe { weights.add(idx * L1) };
+                simd::prefetch_line(row);
+                if dirty_add(d) {
+                    lists[c].push_add(row);
+                } else {
+                    lists[c].push_sub(row);
+                }
+            }
+        }
+    }
+    for (c, rows) in lists.iter().enumerate() {
+        crate::prof::count(crate::prof::INC_ROWS, (rows.n_add + rows.n_sub) as u64);
+        simd::apply_rows_tiled(&parent.acc[c], &mut out.acc[c], rows.adds(), rows.subs());
+    }
+}
+
+/// Derives a single perspective incrementally from the parent state without
+/// any refresh (the caller guarantees `requires_refresh[c]` is false).
+pub fn derive_perspective_into(
+    net: &K6h4Network,
+    parent: &AccState,
+    dirties: &Dirties,
+    _pos: &Position,
+    c: usize,
+    out: &mut AccState,
+) {
+    let perspective = if c == 0 { Color::White } else { Color::Black };
+    let mirror = parent.mirror[c];
+    let mut rows = DeltaRows::new();
+    forward_psq_rows(net, parent, dirties, c, out, &mut rows);
     let tw_ptr = net.threat_weights.as_ptr();
     for i in 0..dirties.dirty_threats.len {
         let d = dirties.dirty_threats.data[i];
@@ -855,6 +1022,10 @@ pub fn derive_incremental(
     dirties: &Dirties,
 ) -> AccState {
     let mut out = AccState::empty();
+    if dirties.dirty_piece.requires_refresh == [false; 2] {
+        derive_both_into(net, parent, dirties, &mut out);
+        return out;
+    }
     for c in 0..2 {
         derive_perspective_into(net, parent, dirties, pos, c, &mut out);
     }
@@ -875,12 +1046,17 @@ pub fn refresh_perspective_cached(
 /// Evaluates a previously computed accumulator state on `pos`.
 /// Returns the raw NNUE value (no PSQT, `OutputScale` removed).
 pub fn evaluate_state(net: &K6h4Network, state: &AccState, pos: &Position) -> i32 {
+    evaluate_with(simd::backend(),net,state,pos)
+}
+
+#[inline(always)]
+pub(crate) fn evaluate_with(backend:simd::Backend,net: &K6h4Network, state: &AccState, pos: &Position) -> i32 {
     let stm = pos.side_to_move.index();
     let opp = pos.side_to_move.flip().index();
     let bucket = net.stack_index(pos);
     #[cfg(target_arch = "x86_64")]
     {
-        match simd::backend() {
+        match backend {
             simd::Backend::Vnni512 | simd::Backend::Avx512Icl => {
                 return unsafe { evaluate_state_fused_avx512_vnni(net, state, bucket, stm, opp) };
             }
@@ -902,7 +1078,7 @@ pub fn evaluate_state(net: &K6h4Network, state: &AccState, pos: &Position) -> i3
     }
     #[cfg(target_arch = "aarch64")]
     {
-        match simd::backend() {
+        match backend {
             simd::Backend::ArmV8DotProd => {
                 return unsafe { evaluate_state_fused_neon_dot(net, state, bucket, stm, opp) };
             }
@@ -992,7 +1168,7 @@ unsafe fn evaluate_state_fused_vnni(
         while bits != 0 {
             let i0 = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let in0 = _mm256_set1_epi32(*(tptr.add((base_chunk + i0) * 4) as *const i32));
+            let in0 = _mm256_set1_epi32(tptr.add((base_chunk + i0) * 4).cast::<i32>().read_unaligned());
             let w0 = fc_ptr.add((base_chunk + i0) * 128);
             if bits == 0 {
                 a0 = _mm256_dpbusd_avx_epi32(a0, in0, _mm256_loadu_si256(w0 as *const __m256i));
@@ -1006,7 +1182,7 @@ unsafe fn evaluate_state_fused_vnni(
             }
             let i1 = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let in1 = _mm256_set1_epi32(*(tptr.add((base_chunk + i1) * 4) as *const i32));
+            let in1 = _mm256_set1_epi32(tptr.add((base_chunk + i1) * 4).cast::<i32>().read_unaligned());
             let w1 = fc_ptr.add((base_chunk + i1) * 128);
             a0 = _mm256_dpbusd_avx_epi32(a0, in0, _mm256_loadu_si256(w0 as *const __m256i));
             a1 = _mm256_dpbusd_avx_epi32(a1, in0, _mm256_loadu_si256(w0.add(32) as *const __m256i));
@@ -1059,7 +1235,7 @@ unsafe fn evaluate_state_fused_avx2(
         while bits != 0 {
             let i0 = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let in0 = _mm256_set1_epi32(*(tptr.add((base_chunk + i0) * 4) as *const i32));
+            let in0 = _mm256_set1_epi32(tptr.add((base_chunk + i0) * 4).cast::<i32>().read_unaligned());
             let w0 = fc_ptr.add((base_chunk + i0) * 128);
             if bits == 0 {
                 a0 = _mm256_add_epi32(
@@ -1094,7 +1270,7 @@ unsafe fn evaluate_state_fused_avx2(
             }
             let i1 = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let in1 = _mm256_set1_epi32(*(tptr.add((base_chunk + i1) * 4) as *const i32));
+            let in1 = _mm256_set1_epi32(tptr.add((base_chunk + i1) * 4).cast::<i32>().read_unaligned());
             let w1 = fc_ptr.add((base_chunk + i1) * 128);
             a0 = _mm256_add_epi32(
                 a0,
@@ -1234,7 +1410,7 @@ unsafe fn evaluate_state_fused_avx512_vnni(
         while bits != 0 {
             let i0 = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let in0 = _mm512_set1_epi32(*(tptr.add((base_chunk + i0) * 4) as *const i32));
+            let in0 = _mm512_set1_epi32(tptr.add((base_chunk + i0) * 4).cast::<i32>().read_unaligned());
             let w0 = fc_ptr.add((base_chunk + i0) * 128);
             if bits == 0 {
                 a0 = _mm512_dpbusd_epi32(a0, in0, _mm512_loadu_si512(w0 as *const __m512i));
@@ -1243,7 +1419,7 @@ unsafe fn evaluate_state_fused_avx512_vnni(
             }
             let i1 = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let in1 = _mm512_set1_epi32(*(tptr.add((base_chunk + i1) * 4) as *const i32));
+            let in1 = _mm512_set1_epi32(tptr.add((base_chunk + i1) * 4).cast::<i32>().read_unaligned());
             let w1 = fc_ptr.add((base_chunk + i1) * 128);
             if bits == 0 {
                 a0 = _mm512_dpbusd_epi32(a0, in0, _mm512_loadu_si512(w0 as *const __m512i));
@@ -1254,7 +1430,7 @@ unsafe fn evaluate_state_fused_avx512_vnni(
             }
             let i2 = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let in2 = _mm512_set1_epi32(*(tptr.add((base_chunk + i2) * 4) as *const i32));
+            let in2 = _mm512_set1_epi32(tptr.add((base_chunk + i2) * 4).cast::<i32>().read_unaligned());
             let w2 = fc_ptr.add((base_chunk + i2) * 128);
             a0 = _mm512_dpbusd_epi32(a0, in0, _mm512_loadu_si512(w0 as *const __m512i));
             a1 = _mm512_dpbusd_epi32(a1, in0, _mm512_loadu_si512(w0.add(64) as *const __m512i));
@@ -1299,7 +1475,7 @@ unsafe fn evaluate_state_fused_avx512(
         while bits != 0 {
             let i0 = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let in0 = _mm512_set1_epi32(*(tptr.add((base_chunk + i0) * 4) as *const i32));
+            let in0 = _mm512_set1_epi32(tptr.add((base_chunk + i0) * 4).cast::<i32>().read_unaligned());
             let w0 = fc_ptr.add((base_chunk + i0) * 128);
             if bits == 0 {
                 a0 = _mm512_add_epi32(
@@ -1320,7 +1496,7 @@ unsafe fn evaluate_state_fused_avx512(
             }
             let i1 = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let in1 = _mm512_set1_epi32(*(tptr.add((base_chunk + i1) * 4) as *const i32));
+            let in1 = _mm512_set1_epi32(tptr.add((base_chunk + i1) * 4).cast::<i32>().read_unaligned());
             let w1 = fc_ptr.add((base_chunk + i1) * 128);
             a0 = _mm512_add_epi32(
                 a0,
@@ -1426,9 +1602,9 @@ unsafe fn finish_fc0_vnni(
     for j in 0..L2 {
         fc0_out[j] = fc0_out[j].wrapping_add(stack.fc0_bias[j]);
     }
-    let fwd = simd::propagate_fc1_fc2_vnni(
+    let fwd = simd::propagate_packed_vnni(
         &fc0_out,
-        &stack.fc1_weights,
+        &stack.fc1_chunks,
         &stack.fc1_bias,
         &stack.fc2_weights,
         stack.fc2_bias,

@@ -83,14 +83,19 @@ pub fn king_bucket(ksq: usize, oksq: usize, mid_mirror: bool) -> (usize, bool) {
 /// Index map: applies file mirror first, then rank flip for black perspective.
 #[inline(always)]
 pub fn index_map(mirror: bool, rotate: bool, s: usize) -> usize {
-    let mut ss = s;
-    if mirror {
-        ss = flip_file(ss);
-    }
-    if rotate {
-        ss = flip_rank(ss);
-    }
-    ss
+    const MAP: [[usize; SQUARE_NB]; 4] = {
+        let mut maps = [[0; SQUARE_NB]; 4];
+        let mut sq = 0;
+        while sq < SQUARE_NB {
+            maps[0][sq] = sq;
+            maps[1][sq] = flip_file(sq);
+            maps[2][sq] = flip_rank(sq);
+            maps[3][sq] = flip_rank(flip_file(sq));
+            sq += 1;
+        }
+        maps
+    };
+    MAP[mirror as usize + 2 * rotate as usize][s]
 }
 
 // ---------------------------------------------------------------------------
@@ -298,7 +303,12 @@ pub fn threat_active_indices_into(
 ) -> usize {
     let occupied = pos.pieces();
     let mut n = 0usize;
-    let mut bb = occupied;
+    // Pawns with no occupied target cannot contribute a threat. Crossed
+    // pawns can also attack horizontally, without wrapping around a file.
+    let beside = shift(occupied, 1) | shift(occupied, -1);
+    let mut bb = occupied ^ pos.pieces_type(PAWN);
+    bb |= pos.pieces_color_type(Color::White, PAWN) & (shift(occupied, -9) | (beside & HALF_BB[1]));
+    bb |= pos.pieces_color_type(Color::Black, PAWN) & (shift(occupied, 9) | (beside & HALF_BB[0]));
     while bb != 0 {
         let from = pop_lsb(&mut bb);
         let attacker = pos.piece_on(from);
@@ -424,6 +434,7 @@ fn threat_offsets() -> &'static Vec<u16> {
     })
 }
 
+#[inline]
 pub fn threat_make_index(
     perspective: Color,
     attacker: u8,
@@ -512,6 +523,7 @@ pub fn k6h4_block_state(pos: &Position) -> [K6h4Block; 2] {
     st
 }
 
+#[inline]
 pub fn k6h4_make_index(
     perspective: Color,
     s: usize,

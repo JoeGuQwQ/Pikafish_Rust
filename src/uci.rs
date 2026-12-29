@@ -270,9 +270,6 @@ impl UciEngine {
     }
 
     fn cmd_go(&mut self, args: &[&str]) {
-        if let Some(st) = &mut self.search_state {
-            st.ensure_threads(self.opts.threads);
-        }
         let limits = self.parse_limits(args);
         if limits.perft > 0 {
             self.cmd_perft(limits.perft);
@@ -302,6 +299,8 @@ impl UciEngine {
             .search_state
             .take()
             .unwrap_or_else(SearchState::new);
+        let mut state = state;
+        state.set_policy(&self.opts.numa_policy);
         let task = spawn_search(
             self.tt.clone(),
             self.network.clone().unwrap(),
@@ -815,6 +814,8 @@ impl UciEngine {
                 .search_state
                 .take()
                 .unwrap_or_else(SearchState::new);
+            let mut state = state;
+            state.set_policy(&self.opts.numa_policy);
             let task = spawn_search(
                 self.tt.clone(),
                 self.network.clone().unwrap(),
@@ -866,7 +867,7 @@ fn parse_uci_move(pos: &Position, s: &str) -> Option<Move> {
 
 impl UciEngine {
     pub fn run_uci(&mut self) {
-        println!("id name Pikafish-Rust 0.1.0");
+        println!("id name Pikafish-Rust {}", env!("CARGO_PKG_VERSION"));
         println!("id author Pikafish-Rust contributors");
         self.print_options();
         println!("uciok");
@@ -908,6 +909,12 @@ impl UciEngine {
                 }
             }
             "isready" => {
+                // Prepare only an idle pool. During a search isready must
+                // respond immediately, without waiting for the workers.
+                if let Some(state) = &mut self.search_state {
+                    state.set_policy(&self.opts.numa_policy);
+                    state.prepare(self.opts.threads.max(1));
+                }
                 if !self.has_network() {
                     if let Some(err) = &self.net_error {
                         println!("info string ERROR: {}", err);

@@ -100,7 +100,25 @@ fn legal_targets(
     target
 }
 
-#[inline]
+trait MoveSink {
+    fn push(&mut self, m: Move);
+}
+
+impl MoveSink for MoveList {
+    #[inline(always)]
+    fn push(&mut self, m: Move) {
+        MoveList::push(self, m);
+    }
+}
+
+impl MoveSink for crate::movepick::ScoredMoves {
+    #[inline(always)]
+    fn push(&mut self, m: Move) {
+        self.push(crate::movepick::ExtMove::new(m, 0));
+    }
+}
+
+#[inline(always)]
 fn generate_for_piece(
     pos: &Position,
     us: Color,
@@ -110,7 +128,7 @@ fn generate_for_piece(
     occ: Bitboard,
     constrained: Bitboard,
     safe_target: Bitboard,
-    list: &mut MoveList,
+    list: &mut impl MoveSink,
 ) {
     let them = us.flip();
     let enemy = pos.pieces_color(them);
@@ -158,8 +176,8 @@ fn generate_for_piece(
     }
 }
 
-#[inline]
-fn gen_type(pos: &Position, ty: GenType, list: &mut MoveList) {
+#[inline(always)]
+fn gen_type(pos: &Position, ty: GenType, list: &mut impl MoveSink) {
     let us = pos.side_to_move;
     let them = us.flip();
     let occ = pos.pieces();
@@ -192,7 +210,8 @@ fn gen_type(pos: &Position, ty: GenType, list: &mut MoveList) {
             ty,
         )
     };
-    for &pt in &[PAWN, BISHOP, ADVISOR, KNIGHT, CANNON, ROOK] {
+    // Spell out the reference order so each attack type is a constant.
+    let mut generate = |pt: u8| {
         generate_for_piece(
             pos,
             us,
@@ -204,7 +223,13 @@ fn gen_type(pos: &Position, ty: GenType, list: &mut MoveList) {
             safe_target,
             list,
         );
-    }
+    };
+    generate(PAWN);
+    generate(BISHOP);
+    generate(ADVISOR);
+    generate(KNIGHT);
+    generate(CANNON);
+    generate(ROOK);
     let mut b = king_attacks(ksq) & target;
     if b != 0 {
         b &= !pos.threats_by(ALL_PIECES);
@@ -217,6 +242,15 @@ fn gen_type(pos: &Position, ty: GenType, list: &mut MoveList) {
 
 /// Generates legal moves of the given type.
 pub fn generate_pseudo(pos: &Position, ty: GenType, list: &mut MoveList) {
+    generate_into(pos, ty, list);
+}
+
+/// Append unscored entries without disturbing the picker's retained captures.
+pub(crate) fn generate_scored(pos: &Position, ty: GenType, list: &mut crate::movepick::ScoredMoves) {
+    generate_into(pos, ty, list);
+}
+
+fn generate_into(pos: &Position, ty: GenType, list: &mut impl MoveSink) {
     match ty {
         GenType::All => {
             if pos.checkers() != 0 {
@@ -226,7 +260,9 @@ pub fn generate_pseudo(pos: &Position, ty: GenType, list: &mut MoveList) {
                 gen_type(pos, GenType::Quiets, list);
             }
         }
-        _ => gen_type(pos, ty, list),
+        GenType::Captures => gen_type(pos, GenType::Captures, list),
+        GenType::Quiets => gen_type(pos, GenType::Quiets, list),
+        GenType::Evasions => gen_type(pos, GenType::Evasions, list),
     }
 }
 
@@ -276,6 +312,50 @@ mod tests {
         pos.set("rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1")
             .unwrap();
         pos
+    }
+
+    #[test]
+    fn generate_scored_matches_move_list_and_preserves_capture_scores() {
+        use crate::movepick::MovePicker;
+
+        let mut pos = startpos();
+        let mut seed = 941u64;
+        let mut saw_evasion = false;
+        let mut saw_prefix = false;
+        for ply in 0..150 {
+            let mut plain = MoveList::new();
+            generate_pseudo(&pos, GenType::All, &mut plain);
+            let mut picker = MovePicker::for_search(&pos, Move::NONE, 5, 0);
+            let scored = &mut picker.moves;
+            let mut prefix = 0;
+            if pos.checkers() != 0 {
+                generate_scored(&pos, GenType::Evasions, scored);
+                saw_evasion |= !scored.is_empty();
+            } else {
+                generate_scored(&pos, GenType::Captures, scored);
+                prefix = scored.len();
+                for (i, item) in scored.iter_mut().enumerate() {
+                    assert_eq!(item.value, 0);
+                    assert!(pos.capture(item.mv));
+                    item.value = -73 - i as i32;
+                }
+                generate_scored(&pos, GenType::Quiets, scored);
+                saw_prefix |= prefix > 0 && scored.len() > prefix;
+            }
+            assert_eq!(plain.len(), scored.len(), "ply {ply}");
+            for (i, item) in scored.iter().enumerate() {
+                assert_eq!(item.mv, plain.as_slice()[i], "ply {ply}, move {i}");
+                let value = if i < prefix { -73 - i as i32 } else { 0 };
+                assert_eq!(item.value, value, "ply {ply}, move {i}");
+            }
+            if plain.is_empty() {
+                break;
+            }
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let m = plain.as_slice()[(seed >> 32) as usize % plain.len()];
+            pos.do_move_with_check(m, pos.gives_check(m), &mut Dirties::default());
+        }
+        assert!(saw_evasion && saw_prefix);
     }
 
     #[test]

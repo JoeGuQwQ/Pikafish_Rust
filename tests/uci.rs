@@ -150,6 +150,42 @@ fn search_returns_legal_bestmove_and_pv() {
 }
 
 #[test]
+fn interrupted_search_completes_qsearch_and_reports_ponder() {
+    let mut engine = Engine::spawn();
+    engine.send("setoption name Threads value 1");
+    engine.send("setoption name Hash value 16");
+    // Master, K6H4 network 071aefc0...: the first search stops during a
+    // tactical sequence; the second recovers the ponder move from the TT.
+    for (fen, budget, nodes, pv) in [
+        (
+            "3akabnr/r8/n8/p1p3p2/2bc4p/2P1P1N2/P5P1P/5R3/2c1K4/C1BA1AB2 w - - 6 18",
+            100_000,
+            100_005,
+            "g4f6 i9i7 f6d5 a8d8 d5f6 i7f7 f2f5",
+        ),
+        (
+            "r1ba1arn1/4k4/nc1R5/p2C2p1p/2p3b2/2B5C/P1c5P/2N1p4/8R/3AKAB2 b - - 3 25",
+            1_000_000,
+            1_000_438,
+            "g9g7 d7g7",
+        ),
+    ] {
+        engine.send("ucinewgame");
+        engine.send(&format!("position fen {fen}"));
+        engine.send(&format!("go nodes {budget}"));
+        let lines = engine.collect_until(|l| l.starts_with("bestmove "), 120_000);
+        let info = lines.iter().rev().find(|l| l.starts_with("info depth ")).unwrap();
+        assert!(info.contains(&format!(" nodes {nodes} ")), "{info}");
+        assert_eq!(info.split_once(" pv ").unwrap().1.trim(), pv);
+        let mut moves = pv.split_whitespace();
+        let best = moves.next().unwrap();
+        let ponder = moves.next().unwrap();
+        assert_eq!(lines.last().unwrap(), &format!("bestmove {best} ponder {ponder}"));
+    }
+    engine.quit();
+}
+
+#[test]
 fn fixed_depth_is_deterministic() {
     fn run() -> Vec<String> {
         let mut e = Engine::spawn();

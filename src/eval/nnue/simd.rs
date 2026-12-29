@@ -767,39 +767,66 @@ unsafe fn apply_rows_tiled_avx2(
     add_rows: &[*const i8],
     sub_rows: &[*const i8],
 ) {
-    use std::arch::x86_64::*;
-    let mut chunk = 0usize;
-    while chunk + 32 <= L1 {
-        let mut acc0 = _mm256_loadu_si256(input.as_ptr().add(chunk) as *const __m256i);
-        let mut acc1 = _mm256_loadu_si256(input.as_ptr().add(chunk + 16) as *const __m256i);
-        for &row in add_rows {
-            let b = _mm256_loadu_si256(row.add(chunk) as *const __m256i);
-            let lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(b));
-            let hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(b, 1));
-            acc0 = _mm256_add_epi16(acc0, lo);
-            acc1 = _mm256_add_epi16(acc1, hi);
-        }
-        for &row in sub_rows {
-            let b = _mm256_loadu_si256(row.add(chunk) as *const __m256i);
-            let lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(b));
-            let hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(b, 1));
-            acc0 = _mm256_sub_epi16(acc0, lo);
-            acc1 = _mm256_sub_epi16(acc1, hi);
-        }
-        _mm256_storeu_si256(output.as_mut_ptr().add(chunk) as *mut __m256i, acc0);
-        _mm256_storeu_si256(output.as_mut_ptr().add(chunk + 16) as *mut __m256i, acc1);
-        chunk += 32;
+    match (add_rows.len(), sub_rows.len()) {
+        (1, 1) => return delta_fixed::<1, 1>(input, output, add_rows, sub_rows),
+        (1, 2) => return delta_fixed::<1, 2>(input, output, add_rows, sub_rows),
+        (2, 1) => return delta_fixed::<2, 1>(input, output, add_rows, sub_rows),
+        (2, 2) => return delta_fixed::<2, 2>(input, output, add_rows, sub_rows),
+        (2, 3) => return delta_fixed::<2, 3>(input, output, add_rows, sub_rows),
+        (3, 2) => return delta_fixed::<3, 2>(input, output, add_rows, sub_rows),
+        (3, 3) => return delta_fixed::<3, 3>(input, output, add_rows, sub_rows),
+        (4, 4) => return delta_fixed::<4, 4>(input, output, add_rows, sub_rows),
+        _ => {}
     }
-    while chunk < L1 {
-        let mut v = input[chunk];
-        for &row in add_rows {
-            v = v.wrapping_add(*row.add(chunk) as i16);
+    use std::arch::x86_64::*;
+    // Pair rows of the same sign, so all backends can use the network's
+    // original signed bytes. maddubs(1, weights) sums two i8s in [-256,254],
+    // never saturating. Keep the unpack order until the end of the tile.
+    const TILE: usize = 128;
+    const _: () = assert!(L1 % TILE == 0);
+    let ones = _mm256_set1_epi8(1);
+    for chunk in (0..L1).step_by(TILE) {
+        let mut acc = [_mm256_setzero_si256(); TILE / 16];
+        macro_rules! apply {
+            ($rows:ident, $op:ident) => {{
+                let mut pairs = $rows.chunks_exact(2);
+                for pair in &mut pairs {
+                    if chunk + TILE < L1 {
+                        for &row in pair {
+                            _mm_prefetch::<_MM_HINT_T0>(row.add(chunk + TILE).cast());
+                            _mm_prefetch::<_MM_HINT_T0>(row.add(chunk + TILE + 64).cast());
+                        }
+                    }
+                    for i in 0..TILE / 32 {
+                        let x = _mm256_loadu_si256(pair[0].add(chunk + 32 * i).cast());
+                        let y = _mm256_loadu_si256(pair[1].add(chunk + 32 * i).cast());
+                        let lo = _mm256_maddubs_epi16(ones, _mm256_unpacklo_epi8(x, y));
+                        let hi = _mm256_maddubs_epi16(ones, _mm256_unpackhi_epi8(x, y));
+                        acc[2 * i] = $op(acc[2 * i], lo);
+                        acc[2 * i + 1] = $op(acc[2 * i + 1], hi);
+                    }
+                }
+                if let Some(&row) = pairs.remainder().first() {
+                    for i in 0..TILE / 32 {
+                        let w = _mm256_loadu_si256(row.add(chunk + 32 * i).cast());
+                        let sign = _mm256_cmpgt_epi8(_mm256_setzero_si256(), w);
+                        acc[2 * i] = $op(acc[2 * i], _mm256_unpacklo_epi8(w, sign));
+                        acc[2 * i + 1] = $op(acc[2 * i + 1], _mm256_unpackhi_epi8(w, sign));
+                    }
+                }
+            }};
         }
-        for &row in sub_rows {
-            v = v.wrapping_sub(*row.add(chunk) as i16);
+        apply!(add_rows, _mm256_add_epi16);
+        apply!(sub_rows, _mm256_sub_epi16);
+        for i in 0..TILE / 32 {
+            let lo = _mm256_permute2x128_si256(acc[2 * i], acc[2 * i + 1], 0x20);
+            let hi = _mm256_permute2x128_si256(acc[2 * i], acc[2 * i + 1], 0x31);
+            let j = chunk + 32 * i;
+            let a = _mm256_loadu_si256(input.as_ptr().add(j).cast());
+            let b = _mm256_loadu_si256(input.as_ptr().add(j + 16).cast());
+            _mm256_storeu_si256(output.as_mut_ptr().add(j).cast(), _mm256_add_epi16(a, lo));
+            _mm256_storeu_si256(output.as_mut_ptr().add(j + 16).cast(), _mm256_add_epi16(b, hi));
         }
-        output[chunk] = v;
-        chunk += 1;
     }
 }
 
@@ -1467,6 +1494,72 @@ pub unsafe fn propagate_fc1_fc2_vnni(
     let fc2_out = fc2_bias.wrapping_add(lanes.iter().sum::<i32>());
     let skip_0 = fc0_out[30] - fc0_out[31];
     fc2_out + skip_0
+}
+
+// Convert 32 preactivations into squared and clipped bytes. Saturating to
+// i16 first is exact: beyond that range the squared output is already 127.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn activation_pair<const SHIFT: i32, const SQUARE: i32>(
+    x: [std::arch::x86_64::__m256i; 4],
+) -> [std::arch::x86_64::__m256i; 2] {
+    use std::arch::x86_64::*;
+    let a = _mm256_packs_epi32(x[0], x[1]);
+    let b = _mm256_packs_epi32(x[2], x[3]);
+    let squared = _mm256_packs_epi16(
+        _mm256_srli_epi16::<SQUARE>(_mm256_mulhi_epi16(a, a)),
+        _mm256_srli_epi16::<SQUARE>(_mm256_mulhi_epi16(b, b)),
+    );
+    let clipped = _mm256_max_epi8(
+        _mm256_setzero_si256(),
+        _mm256_packs_epi16(_mm256_srai_epi16::<SHIFT>(a), _mm256_srai_epi16::<SHIFT>(b)),
+    );
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    [
+        _mm256_permutevar8x32_epi32(squared, order),
+        _mm256_permutevar8x32_epi32(clipped, order),
+    ]
+}
+
+/// AVX-VNNI dense layers, with four input bytes broadcast across 32 outputs.
+/// Each lane is an independent output, so only the final layer needs a sum.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avxvnni")]
+pub(super) unsafe fn propagate_packed_vnni(
+    fc0: &[i32; 32],
+    weights: &[i8],
+    biases: &[i32; 32],
+    final_weights: &[i8],
+    final_bias: i32,
+) -> i32 {
+    use std::arch::x86_64::*;
+    assert_eq!(weights.len(), 16 * 128);
+    assert_eq!(final_weights.len(), 128);
+    let load = |p: &[i32; 32]| -> [__m256i; 4] {
+        std::array::from_fn(|i| _mm256_loadu_si256(p.as_ptr().add(8 * i).cast()))
+    };
+    let first = activation_pair::<7, 5>(load(fc0));
+    let mut sums = load(biases);
+    let input = first.as_ptr().cast::<i32>();
+    for group in 0..16 {
+        let x = _mm256_set1_epi32(input.add(group).read_unaligned());
+        let row = weights.as_ptr().add(group * 128);
+        for (j, v) in sums.iter_mut().enumerate() {
+            let w = _mm256_loadu_si256(row.add(j * 32).cast());
+            *v = _mm256_dpbusd_avx_epi32(*v, x, w);
+        }
+    }
+    let second = activation_pair::<6, 3>(sums);
+    let mut total = _mm256_setzero_si256();
+    for (i, x) in first.into_iter().chain(second).enumerate() {
+        let w = _mm256_loadu_si256(final_weights.as_ptr().add(i * 32).cast());
+        total = _mm256_dpbusd_avx_epi32(total, x, w);
+    }
+    let mut lanes = [0i32; 8];
+    _mm256_storeu_si256(lanes.as_mut_ptr().cast(), total);
+    final_bias.wrapping_add(lanes.iter().sum::<i32>()) + (fc0[30] - fc0[31])
 }
 
 /// Scalar fallback for `propagate_fc1_fc2_vnni`.
@@ -3007,6 +3100,42 @@ mod tests {
         *seed
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn paired_avx2_rows_match_wrapping_scalar() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let input: [i16; L1] = std::array::from_fn(|i| if i % 2 == 0 { i16::MAX } else { i16::MIN });
+        let rows: Vec<[i8; L1]> = (0..16).map(|r| std::array::from_fn(|j| {
+            match r {
+                0 | 1 => i8::MIN,
+                2 | 3 => i8::MAX,
+                _ => (j * 31 + r * 17) as i8,
+            }
+        })).collect();
+        let ptrs: Vec<_> = rows.iter().map(|r| r.as_ptr()).collect();
+        for adds in 0..=8 {
+            for subs in 0..=8 {
+                let mut output = [0i16; L1];
+                // SAFETY: feature checked above; all pointers remain live for L1 bytes.
+                unsafe {
+                    apply_rows_tiled_avx2(&input, &mut output, &ptrs[..adds], &ptrs[8..8 + subs]);
+                }
+                for j in 0..L1 {
+                    let mut expected = input[j];
+                    for row in &rows[..adds] {
+                        expected = expected.wrapping_add(row[j] as i16);
+                    }
+                    for row in &rows[8..8 + subs] {
+                        expected = expected.wrapping_sub(row[j] as i16);
+                    }
+                    assert_eq!(output[j], expected, "adds={adds} subs={subs} lane={j}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn add_row_matches_scalar() {
         let mut seed = 12345u64;
@@ -3263,5 +3392,32 @@ mod tests {
                 dot_u8_i8_scalar(&input, &row, len)
             );
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn delta_fixed<const A: usize, const S: usize>(
+    input: &[i16; L1],
+    output: &mut [i16; L1],
+    add: &[*const i8],
+    sub: &[*const i8],
+) {
+    use std::arch::x86_64::*;
+    for j in (0..L1).step_by(16) {
+        let mut v = _mm256_loadu_si256(input.as_ptr().add(j).cast());
+        for i in 0..A {
+            v = _mm256_add_epi16(
+                v,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(add[i].add(j).cast())),
+            );
+        }
+        for i in 0..S {
+            v = _mm256_sub_epi16(
+                v,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(sub[i].add(j).cast())),
+            );
+        }
+        _mm256_storeu_si256(output.as_mut_ptr().add(j).cast(), v);
     }
 }

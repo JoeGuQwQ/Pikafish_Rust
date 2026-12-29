@@ -13,6 +13,101 @@ use crate::zobrist;
 pub const MAX_HIST: usize = 512;
 pub const FILTER_SIZE: usize = 1 << 14;
 
+/// Only the child history keys are exposed while the board is being updated.
+pub(crate) struct ChildKeys {
+    pub pawn: Key,
+    pub minor: Key,
+    pub non_pawn: [Key; 2],
+    pub has_rook: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn prefetch_key_and_child_keys_match_full_rebuild() {
+    const BOARD: &str = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR";
+    let mut pos = Position::default();
+    let mut rebuilt = Position::default();
+    let mut dirty = Dirties::default();
+    for side in ["w", "b"] {
+        for clock in [12, 13, 20, 21] {
+            pos.set(&format!("{BOARD} {side} - - {clock} 1")).unwrap();
+            let parent = *pos.st();
+            let fen = pos.fen();
+            let mut saw_capture = false;
+            let mut saw_quiet = false;
+            for m in crate::movegen::generate_legal(&pos) {
+                let capture = pos.capture(m);
+                saw_capture |= capture;
+                saw_quiet |= !capture;
+                let check = pos.gives_check(m);
+                let hint = pos.prefetch_key(m);
+                pos.do_move_with_check(m, check, &mut dirty);
+                rebuilt.set(&pos.fen()).unwrap();
+                let raw = rebuilt.st().key;
+                let mut expected = raw;
+                if !capture && clock >= 13 {
+                    expected ^= make_key(((clock - 13) / 8) as u64) << 1;
+                }
+                assert_eq!(hint, expected);
+                assert_eq!(pos.st().key, raw);
+                assert_eq!(pos.st().pawn_key, rebuilt.st().pawn_key);
+                assert_eq!(pos.st().minor_piece_key, rebuilt.st().minor_piece_key);
+                assert_eq!(pos.st().non_pawn_key, rebuilt.st().non_pawn_key);
+                assert_eq!(pos.st().rule60, if capture { 0 } else { clock + 1 });
+                pos.undo_move(m);
+                assert_eq!(pos.fen(), fen);
+                assert_eq!(pos.st().key, parent.key);
+
+                // A filter hit changes quiet prefetches, never the stored raw key.
+                let slot = raw as usize & (FILTER_SIZE - 1);
+                assert_eq!(pos.filter[slot], 0);
+                pos.filter[slot] = 1;
+                if !capture {
+                    expected ^= make_key(14) << 1;
+                }
+                assert_eq!(pos.prefetch_key(m), expected);
+                pos.do_move_with_check(m, check, &mut dirty);
+                assert_eq!(pos.st().key, raw);
+                pos.undo_move(m);
+                assert_eq!(pos.filter[slot], 1);
+                pos.filter[slot] = 0;
+                assert_eq!(pos.st().key, parent.key);
+            }
+            assert!(saw_capture && saw_quiet);
+            pos.do_null_move();
+            assert_eq!(pos.st().key, parent.key ^ zobrist::side());
+            pos.undo_null_move();
+            assert_eq!(pos.fen(), fen);
+            assert_eq!(pos.st().key, parent.key);
+        }
+    }
+}
+
+#[test]
+fn history_hint_matches_child_after_last_rook_capture() {
+    let mut pos = Position::default();
+    pos.set("4k4/9/9/9/9/4P4/9/9/r8/2N1K4 w - - 0 1").unwrap();
+    let mut dirty = Dirties::default();
+    let mut moves_seen = 0;
+    let mut last_rook_captures = 0;
+    for m in crate::movegen::generate_legal(&pos) {
+        let capture = pos.capture(m);
+        let mut hint = None;
+        pos.do_move_with_hint(m, pos.gives_check(m), &mut dirty, |k| hint = Some(k));
+        let keys = hint.unwrap();
+        assert_eq!(keys.pawn, pos.pawn_key());
+        assert_eq!(keys.minor, pos.minor_piece_key());
+        assert_eq!(keys.non_pawn, [pos.non_pawn_key(Color::White), pos.non_pawn_key(Color::Black)]);
+        assert_eq!(keys.has_rook, pos.pieces_type(ROOK) != 0);
+        if capture && !keys.has_rook {
+            last_rook_captures += 1;
+        }
+        moves_seen += 1;
+        pos.undo_move(m);
+    }
+    assert!(last_rook_captures > 0 && moves_seen > last_rook_captures);
+}
+
 #[derive(Clone, Copy)]
 pub struct StateInfo {
     // Copied on move
@@ -268,8 +363,8 @@ impl Position {
         let to = m.to_sq();
         let pc = self.board[from];
         let captured = self.board[to];
-        let mut k = self.st().key ^ zobrist::side();
-        k ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
+        let psq = &zobrist::KEYS.psq[pc as usize];
+        let mut k = self.st().key ^ zobrist::side() ^ psq[from] ^ psq[to];
         if captured != NO_PIECE {
             k ^= zobrist::psq(captured, to);
             return k;
@@ -828,23 +923,39 @@ impl Position {
         s: usize,
         dts: &mut DirtyThreats,
     ) {
+        #[cfg(all(target_arch = "x86_64", feature = "simd-threats"))]
+        if crate::geometry::record_changes::<COMPUTE_RAY>(self, s, pc, put_piece, dts) {
+            return;
+        }
         let occupied = self.pieces();
-        let r_attacks = rook_attacks(s, occupied);
-        let c_attacks = cannon_attacks(s, occupied);
-        let pt = type_of(pc);
+        let (r_attacks, c_attacks, mut threatened, mut incoming) = {
+                let r_attacks = rook_attacks(s, occupied);
+                let c_attacks = cannon_attacks(s, occupied);
+                let pt = type_of(pc);
 
-        // Outgoing threats.
-        let mut threatened: Bitboard = match pt {
-            PAWN => pawn_attacks(color_of(pc), s),
-            ROOK => r_attacks,
-            CANNON => c_attacks,
-            KNIGHT => knight_attacks(s, occupied),
-            BISHOP => bishop_attacks(s, occupied),
-            ADVISOR => advisor_attacks(s),
-            KING => king_attacks(s),
-            _ => 0,
-        } & occupied;
+                // Outgoing threats.
+                let threatened: Bitboard = match pt {
+                    PAWN => pawn_attacks(color_of(pc), s),
+                    ROOK => r_attacks,
+                    CANNON => c_attacks,
+                    KNIGHT => knight_attacks(s, occupied),
+                    BISHOP => bishop_attacks(s, occupied),
+                    ADVISOR => advisor_attacks(s),
+                    KING => king_attacks(s),
+                    _ => 0,
+                } & occupied;
 
+                // Incoming threats.
+                let incoming = (pawn_attacks_to(Color::White, s)
+                    & self.pieces_color_type(Color::White, PAWN))
+                    | (pawn_attacks_to(Color::Black, s) & self.pieces_color_type(Color::Black, PAWN))
+                    | (knight_to_attacks(s, occupied) & self.pieces_type(KNIGHT))
+                    | (bishop_attacks(s, occupied) & self.pieces_type(BISHOP))
+                    | (advisor_attacks(s) & self.pieces_type(ADVISOR))
+                    | (king_attacks(s) & self.pieces_type(KING));
+
+                (r_attacks, c_attacks, threatened, incoming)
+            };
         while threatened != 0 {
             let threatened_sq = pop_lsb(&mut threatened);
             if threatened_sq == s {
@@ -855,15 +966,6 @@ impl Position {
                 Self::add_dirty_threat(dts, put_piece, pc, threatened_pc, s, threatened_sq);
             }
         }
-
-        // Incoming threats.
-        let mut incoming = (pawn_attacks_to(Color::White, s) & self.pieces_color_type(Color::White, PAWN))
-            | (pawn_attacks_to(Color::Black, s) & self.pieces_color_type(Color::Black, PAWN))
-            | (knight_to_attacks(s, occupied) & self.pieces_type(KNIGHT))
-            | (bishop_attacks(s, occupied) & self.pieces_type(BISHOP))
-            | (advisor_attacks(s) & self.pieces_type(ADVISOR))
-            | (king_attacks(s) & self.pieces_type(KING));
-
         if COMPUTE_RAY {
             // Rooks threatening pieces on the other side of `s`.
             let mut sliders = r_attacks & self.pieces_type(ROOK);
@@ -988,6 +1090,12 @@ impl Position {
 
     fn swap_piece_dirty(&mut self, s: usize, pc: u8, dts: &mut DirtyThreats) {
         let old = self.board[s];
+        #[cfg(all(target_arch = "x86_64", feature = "simd-threats"))]
+        if crate::geometry::record_swap(&self.board, s, old, pc, dts) {
+            self.remove_piece(s);
+            self.put_piece(pc, s);
+            return;
+        }
         self.remove_piece(s);
         self.update_piece_threats::<false>(old, false, s, dts);
         self.put_piece(pc, s);
@@ -1182,6 +1290,16 @@ impl Position {
     }
 
     pub fn do_move_with_check(&mut self, m: Move, gives_check: bool, dirties: &mut Dirties) {
+        self.do_move_with_hint(m, gives_check, dirties, |_| {});
+    }
+
+    pub(crate) fn do_move_with_hint(
+        &mut self,
+        m: Move,
+        gives_check: bool,
+        dirties: &mut Dirties,
+        hint: impl FnOnce(ChildKeys),
+    ) {
         debug_assert!(m.is_ok());
         let us = self.side_to_move;
         let them = us.flip();
@@ -1198,7 +1316,8 @@ impl Position {
         let next_idx = (prev_idx + 1) & (MAX_HIST - 1);
         self.state_idx = next_idx;
 
-        let mut ns = StateInfo {
+        let ns = &mut self.state_infos[next_idx];
+        *ns = StateInfo {
             pawn_key: prev.pawn_key,
             minor_piece_key: prev.minor_piece_key,
             non_pawn_key: prev.non_pawn_key,
@@ -1224,39 +1343,50 @@ impl Position {
         }
         ns.rep_window = (ns.rep_window + 1).min(MAX_HIST as i32 - MAX_PLY - 10 - 1);
 
-        let mut k = prev.key ^ zobrist::side();
+        let psq = &zobrist::KEYS.psq[pc as usize];
+        let moved = psq[from] ^ psq[to];
+        let mut k = prev.key ^ zobrist::side() ^ moved;
 
         if captured != NO_PIECE {
-            let capsq = to;
+            let victim = zobrist::psq(captured, to);
             let cpt = type_of(captured);
             if cpt == PAWN {
-                ns.pawn_key ^= zobrist::psq(captured, capsq);
+                ns.pawn_key ^= victim;
             } else {
-                ns.non_pawn_key[them.index()] ^= zobrist::psq(captured, capsq);
+                ns.non_pawn_key[them.index()] ^= victim;
                 if (cpt & 1) != 0 {
                     ns.major_material[them.index()] -= PIECE_VALUE[captured as usize];
                     if cpt != ROOK {
-                        ns.minor_piece_key ^= zobrist::psq(captured, capsq);
+                        ns.minor_piece_key ^= victim;
                     }
                 }
             }
-            k ^= zobrist::psq(captured, capsq);
+            k ^= victim;
             ns.check10 = [0, 0];
             ns.rule60 = 0;
             ns.rep_window = 0;
         }
-        k ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
         ns.key = k;
 
         let pt = type_of(pc);
         if pt == PAWN {
-            ns.pawn_key ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
+            ns.pawn_key ^= moved;
         } else {
-            ns.non_pawn_key[us.index()] ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
+            ns.non_pawn_key[us.index()] ^= moved;
             if pt == KNIGHT || pt == CANNON {
-                ns.minor_piece_key ^= zobrist::psq(pc, from) ^ zobrist::psq(pc, to);
+                ns.minor_piece_key ^= moved;
             }
         }
+
+        // Start fetching history before threat updates. The board still includes
+        // the victim; only a rook at the destination can disappear.
+        let side = them as Key;
+        hint(ChildKeys {
+            pawn: ns.pawn_key ^ side,
+            minor: ns.minor_piece_key ^ side,
+            non_pawn: [ns.non_pawn_key[0] ^ side, ns.non_pawn_key[1] ^ side],
+            has_rook: self.pieces_type(ROOK) & !square_bb(to) != 0,
+        });
 
         // Record dirty piece / threat information for NNUE incremental updates.
         let _t_thr = crate::prof::Timer::new(crate::prof::DO_MOVE_THREATS);
@@ -1303,17 +1433,18 @@ impl Position {
             self.move_piece_dirty(from, to, &mut dirties.dirty_threats);
         }
 
+        let new_ksq = if pt == KING { to } else { ksq_us };
         let mid_us_after = self.mid_encoding[us.index()];
         let mid_them_after = self.mid_encoding[them.index()];
         let mirror_after_us = crate::eval::nnue::features::king_bucket(
-            self.king_square(us),
-            self.king_square(them),
+            new_ksq,
+            ksq_them,
             requires_mid_mirror_enc(mid_us_after, mid_them_after),
         )
         .1;
         let mirror_after_them = crate::eval::nnue::features::king_bucket(
-            self.king_square(them),
-            self.king_square(us),
+            ksq_them,
+            new_ksq,
             requires_mid_mirror_enc(mid_them_after, mid_us_after),
         )
         .1;
@@ -1326,17 +1457,18 @@ impl Position {
             crate::prof::count(crate::prof::REFRESH_MIRROR, 1);
         }
 
-        ns.captured_piece = captured;
         drop(_t_thr);
         self.side_to_move = them;
 
-        ns.checkers_bb = if gives_check {
-            self.checkers_to(us, self.king_square(them), self.pieces())
+        let checkers = if gives_check {
+            self.checkers_to(us, ksq_them, self.pieces())
         } else {
             0
         };
+        let ns = &mut self.state_infos[next_idx];
+        ns.checkers_bb = checkers;
+        ns.captured_piece = captured;
         ns.piece_placement = self.board_pack;
-        self.state_infos[next_idx] = ns;
         // Only the sentinel entry / valid flag must be invalidated; avoid
         // clearing the whole cached bitboards (~350 bytes) on every move.
         unsafe {
@@ -1435,6 +1567,10 @@ impl Position {
 
         let mut occupied = self.pieces() ^ square_bb(from) ^ square_bb(to);
         let mut stm = self.side_to_move;
+        #[cfg(all(target_arch = "x86_64", feature = "simd-see"))]
+        if let Some(value) = crate::geometry::exchange(self, from, to, swap) {
+            return value;
+        }
         let mut attackers = self.attackers_to(to, occupied);
         let king_attacks = attackers & self.pieces_type(KING) != 0;
         if king_attacks {
@@ -1648,8 +1784,10 @@ impl Position {
                         chase |= 1 << self.id_board[to];
                     } else {
                         let (captured, id) = self.light_do_move(mv);
+                        // The light capture has passed the turn to the defender.
+                        // Only a legal reply by that side protects the target.
                         let mut recaptures =
-                            self.attackers_to(to, self.pieces()) & self.pieces_color(stm);
+                            self.attackers_to(to, self.pieces()) & self.pieces_color(them);
                         let mut true_chase = true;
                         while recaptures != 0 {
                             let s = pop_lsb(&mut recaptures);
@@ -1736,6 +1874,64 @@ impl Position {
             }
         } else {
             VALUE_DRAW
+        }
+    }
+}
+
+#[cfg(test)]
+mod chase_regression {
+    use super::*;
+
+    // One lead-in move puts the four-ply cycle strictly below the root.
+    // These positions came from the first differing rule verdicts in the
+    // single-thread master traces, not just the final root scores.
+    #[test]
+    fn defender_recaptures_determine_perpetual_chase() {
+        let cases = [
+            (
+                "2bakc3/4an2r/2n1b4/p1R1p1p1p/1r7/4P2R1/P1P3P1P/B3C3N/4A4/3AK1B2 b - - 0 11",
+                "c7a8 c6c8 a8b6 c8c6 b6a8",
+                (true, VALUE_DRAW),
+            ),
+            (
+                "9/4k4/P8/9/9/8p/9/2r1B4/4A4/2B1KA3 b - - 0 11",
+                "c2b2 e2c4 b2b4 c4e2 b4b2",
+                (true, VALUE_DRAW),
+            ),
+            (
+                "r1bakabn1/4n4/3r5/4p1p2/8p/1p7/P1P1P1P1P/N3B3C/1R2AN2R/c3KA3 b - - 0 11",
+                "a9a3 b1a1 a0b0 a1b1 b0a0",
+                (false, mated_in(5)),
+            ),
+            (
+                "3k5/4a4/b3b4/2p6/3r4p/6p2/9/3NB4/4A4/2B1K4 b - - 0 11",
+                "d5d4 d2b3 d4b4 b3d2 b4d4",
+                (true, VALUE_DRAW),
+            ),
+        ];
+        for (fen, line, expected) in cases {
+            let mut pos = Position::default();
+            pos.set(fen).unwrap();
+            let mut played = Vec::new();
+            for token in line.split_whitespace() {
+                let sq = |file: u8, rank: u8| (file - b'a') as usize + 9 * (rank - b'0') as usize;
+                let b = token.as_bytes();
+                let mv = Move::make(sq(b[0], b[1]), sq(b[2], b[3]));
+                assert!(crate::movegen::generate_legal(&pos).contains(&mv), "{fen} {token}");
+                pos.do_move(mv);
+                played.push(mv);
+            }
+            let before = (pos.fen(), pos.key(), pos.rep_window());
+            for _ in 0..2 {
+                let mut result = VALUE_NONE;
+                let decided = pos.rule_judge(&mut result, 5);
+                assert_eq!((decided, result), expected, "{line}");
+                assert_eq!((pos.fen(), pos.key(), pos.rep_window()), before, "{line}");
+            }
+            for mv in played.into_iter().rev() {
+                pos.undo_move(mv);
+            }
+            assert_eq!(pos.fen(), fen);
         }
     }
 }
@@ -1894,9 +2090,7 @@ impl Position {
                         if self.rule_settings.repetition == RepetitionRule::AllowChase {
                             *result = self.draw_value(true);
                         } else {
-                            let saved = self.snapshot_for_chases();
-                            let v = self.detect_chases(i, ply);
-                            self.restore_for_chases(saved);
+                            let v = self.chase_verdict(i, ply);
                             *result = if v == VALUE_DRAW { self.draw_value(true) } else { v };
                         }
                     } else if !check_us {
@@ -1945,47 +2139,16 @@ impl Position {
         false
     }
 
-    fn snapshot_for_chases(&self) -> Position {
-        Position {
-            board: self.board,
-            by_type_bb: self.by_type_bb,
-            by_color_bb: self.by_color_bb,
-            piece_count: self.piece_count,
-            board_pack: self.board_pack,
-            mid_encoding: self.mid_encoding,
-            game_ply: self.game_ply,
-            side_to_move: self.side_to_move,
-            filter: Vec::new(),
-            id_board: self.id_board,
-            state_idx: self.state_idx,
-            state_infos: self.state_infos.clone(),
-            threats_cache: vec![Cell::new([0u128; 8]); MAX_HIST].into_boxed_slice(),
-            extra_cache: vec![Cell::new(ExtraBitboards {
-                blockers_for_king: [0; 2],
-                pinners: [0; 2],
-                check_squares: [0; 8],
-                valid: false,
-            }); MAX_HIST]
-            .into_boxed_slice(),
-            rule_settings: self.rule_settings,
-        }
-    }
-
-    fn restore_for_chases(&mut self, saved: Position) {
-        self.board = saved.board;
-        self.by_type_bb = saved.by_type_bb;
-        self.by_color_bb = saved.by_color_bb;
-        self.piece_count = saved.piece_count;
-        self.board_pack = saved.board_pack;
-        self.mid_encoding = saved.mid_encoding;
-        self.game_ply = saved.game_ply;
-        self.side_to_move = saved.side_to_move;
-        self.id_board = saved.id_board;
-        self.state_idx = saved.state_idx;
-        self.state_infos = saved.state_infos;
+    // A chase rollback visits existing history entries, but never writes them.
+    // Keep the board snapshot out of the normal rule_judge stack frame.
+    #[inline(never)]
+    fn chase_verdict(&mut self, distance: i32, ply: i32) -> Value {
+        let saved = (self.board, self.by_type_bb, self.by_color_bb, self.piece_count, self.board_pack, self.mid_encoding, self.side_to_move, self.id_board, self.state_idx);
+        let value = self.detect_chases(distance, ply);
+        (self.board, self.by_type_bb, self.by_color_bb, self.piece_count, self.board_pack, self.mid_encoding, self.side_to_move, self.id_board, self.state_idx) = saved;
         self.threats_cache[self.state_idx].set([0u128; 8]);
         self.extra_cache[self.state_idx].set(ExtraBitboards::default());
-        self.rule_settings = saved.rule_settings;
+        value
     }
 
     /// Flips the position with colors and ranks reversed (debugging helper).
@@ -2201,6 +2364,67 @@ mod tests {
             p.do_move(m);
             let ksq = p.king_square(Color::Black);
             assert_eq!(p.checkers_to(Color::White, ksq, p.pieces()), 0);
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod ray_checks {
+    use super::*;
+    #[test]
+    fn rays_match_scalar_attacks() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut x = 123456789u64;
+        for _ in 0..10 {
+            let mut p = Position::default();
+            p.set(crate::uci::START_FEN).unwrap();
+            for _ in 0..80 {
+                let moves = crate::movegen::generate_legal(&p);
+                if moves.is_empty() {
+                    break;
+                }
+                for s in 0..90 {
+                    let occ = p.pieces();
+                    let pc = p.piece_on(s);
+                    let r = crate::geometry::rays(&p.board, s, pc, None).unwrap();
+                    assert_eq!(r.first, rook_attacks(s, occ) & occ);
+                    assert_eq!(r.second, cannon_attacks(s, occ) & occ);
+                    let expected = (pawn_attacks_to(Color::White, s)
+                        & p.pieces_color_type(Color::White, PAWN))
+                        | (pawn_attacks_to(Color::Black, s)
+                            & p.pieces_color_type(Color::Black, PAWN))
+                        | (knight_to_attacks(s, occ) & p.pieces_type(KNIGHT))
+                        | (bishop_attacks(s, occ) & p.pieces_type(BISHOP))
+                        | (advisor_attacks(s) & p.pieces_type(ADVISOR))
+                        | (king_attacks(s) & p.pieces_type(KING));
+                    assert_eq!(r.incoming, expected, "incoming {s}");
+                    if pc != NO_PIECE {
+                        let out = match type_of(pc) {
+                            PAWN => pawn_attacks(color_of(pc), s),
+                            CANNON => cannon_attacks(s, occ),
+                            ROOK => rook_attacks(s, occ),
+                            KNIGHT => knight_attacks(s, occ),
+                            BISHOP => bishop_attacks(s, occ),
+                            ADVISOR => advisor_attacks(s),
+                            _ => king_attacks(s),
+                        };
+                        assert_eq!(r.out, out & occ, "out {s}");
+                    }
+                }
+                for m in &moves {
+                    let f = m.from_sq();
+                    let t = m.to_sq();
+                    let occ = p.pieces() ^ square_bb(f) ^ square_bb(t);
+                    let r = crate::geometry::rays(&p.board, t, p.piece_on(f), Some(f)).unwrap();
+                    assert_eq!(r.incoming, p.attackers_to(t, occ) & occ, "see {m}");
+                }
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                p.do_move(moves[x as usize % moves.len()]);
+            }
         }
     }
 }

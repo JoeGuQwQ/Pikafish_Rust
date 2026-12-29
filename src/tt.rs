@@ -156,7 +156,9 @@ impl TranspositionTable {
                 _mm_prefetch::<_MM_HINT_T0>(cluster as *const Cluster as *const i8);
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch="aarch64")]
+        unsafe { core::arch::asm!("prfm pldl1keep, [{p}]",p=in(reg) cluster, options(nostack,preserves_flags,readonly)); }
+        #[cfg(not(any(target_arch="aarch64",target_arch="x86_64")))]
         {
             let _ = cluster;
         }
@@ -164,6 +166,7 @@ impl TranspositionTable {
 
     /// Probes the table for `key`. Returns the probe result and the index of
     /// the entry the reference writer would target.
+    #[inline]
     pub fn probe_entry(&self, key: Key, ply: i32, rule60: i32) -> (Option<TTProbe>, usize) {
         let _t = crate::prof::Timer::new(crate::prof::TT_PROBE);
         let cluster = &self.clusters[self.cluster_of(key)];
@@ -221,6 +224,7 @@ impl TranspositionTable {
 
     /// Stores an entry into the given cluster entry index.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn store_at(
         &self,
         key: Key,
@@ -292,6 +296,7 @@ impl TranspositionTable {
     }
 
     /// Decrements the stored depth of the entry at `entry_idx`.
+    #[inline]
     pub fn penalize_at(&self, key: Key, entry_idx: usize, penalty: i32) {
         let cluster = &self.clusters[self.cluster_of(key)];
         let e = &cluster.entry[entry_idx.min(CLUSTER_SIZE - 1)];
@@ -323,12 +328,47 @@ impl TranspositionTable {
 
 #[inline]
 pub fn value_to_tt(v: Value, ply: i32) -> Value {
+    // Evaluation-only entries have no search score. VALUE_NONE is above the
+    // mate threshold, but must survive a probe at a different ply unchanged.
+    if !is_valid(v) {
+        return VALUE_NONE;
+    }
     if is_win(v) {
         v + ply
     } else if is_loss(v) {
         v - ply
     } else {
         v
+    }
+}
+
+#[cfg(test)]
+mod score_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn evaluation_only_entry_never_becomes_a_mate_score() {
+        let tt = TranspositionTable::new(1);
+        let key = 0x1234_5678_9abc_def1;
+        let (_, slot) = tt.probe_entry(key, 5, 0);
+        tt.store_at(key, slot, Move::NONE, VALUE_NONE, 2136, DEPTH_NONE + 1, 0, 5, false);
+        for ply in [0, 5, 9, 20] {
+            let entry = tt.probe_entry(key, ply, 0).0.expect("evaluation entry");
+            assert_eq!(entry.eval, 2136);
+            assert_eq!(entry.value, VALUE_NONE, "probe ply {ply}");
+        }
+    }
+
+    #[test]
+    fn only_mate_scores_change_with_probe_ply() {
+        for sign in [-1, 1] {
+            let mate = sign * (VALUE_MATE - 12);
+            let stored = value_to_tt(mate, 5);
+            assert_eq!(stored, sign * (VALUE_MATE - 7));
+            assert_eq!(value_from_tt(stored, 9, 0), sign * (VALUE_MATE - 16));
+            let ordinary = sign * 2136;
+            assert_eq!(value_from_tt(value_to_tt(ordinary, 5), 9, 0), ordinary);
+        }
     }
 }
 

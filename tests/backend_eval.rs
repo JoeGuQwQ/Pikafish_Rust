@@ -45,10 +45,21 @@ fn all_backends_evaluate_identically_on_real_network() {
         .map(|(st, pos)| net.evaluate_state(st, pos))
         .collect();
 
-    for b in simd::supported_backends() {
+    let mut backends = simd::supported_backends();
+    // The startup selector normally lists BMI2 instead of plain AVX2.
+    // Exercise the latter explicitly on machines supporting both.
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && !backends.contains(&simd::Backend::Avx2) {
+        backends.push(simd::Backend::Avx2);
+    }
+    for b in backends {
         simd::set_backend(b);
+        eprintln!("NNUE regression backend: {}", simd::selected_backend_name());
+        let mut cache = net.new_acc_cache();
         for (i, (st, pos)) in states.iter().zip(positions.iter()).enumerate() {
-            let got = net.evaluate_state(st, pos);
+            let cached = net.derive_full_cached(pos, &mut cache);
+            assert_eq!(st.acc, cached.acc, "cached {} position {i}", b.name());
+            let got = net.evaluate_state(&cached, pos);
             assert_eq!(
                 got, scalar[i],
                 "backend {} position {} mismatch",

@@ -15,6 +15,9 @@ path = "src/main.rs"
 
 [features]
 prof = []
+# Independently benchmark ray-space gathers against split bitboards.
+simd-threats = []
+simd-see = []
 
 [profile.release]
 opt-level = 3

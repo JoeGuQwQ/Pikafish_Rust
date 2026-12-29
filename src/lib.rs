@@ -13,3 +13,5 @@ pub mod search;
 pub mod uci;
 pub mod prof;
 pub mod prefetch;
+
+mod geometry;

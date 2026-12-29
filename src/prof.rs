@@ -100,19 +100,10 @@ pub const SLOTS: usize = 43;
 
 #[cfg(feature = "prof")]
 mod imp {
-    use std::cell::UnsafeCell;
-
     use super::SLOTS;
-
-    struct GlobalProf(UnsafeCell<([u64; SLOTS], [u64; SLOTS])>);
-    unsafe impl Sync for GlobalProf {}
-    static PROF: GlobalProf = GlobalProf(UnsafeCell::new(([0; SLOTS], [0; SLOTS])));
-
-    #[inline(always)]
-    fn arrays() -> *mut ([u64; SLOTS], [u64; SLOTS]) {
-        PROF.0.get()
-    }
-
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CYC: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static CNT: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
     #[inline(always)]
     pub fn now() -> u64 {
         #[cfg(target_arch = "x86_64")]
@@ -134,38 +125,23 @@ mod imp {
             return;
         }
         let d = now().wrapping_sub(t0);
-        unsafe {
-            let p = arrays();
-            (*p).0[slot] = (*p).0[slot].wrapping_add(d);
-            (*p).1[slot] += 1;
-        }
+        CYC[slot].fetch_add(d, Relaxed);
+        CNT[slot].fetch_add(1, Relaxed);
     }
-
-    #[inline(always)]
     pub fn count(slot: usize, n: u64) {
-        unsafe {
-            let p = arrays();
-            (*p).1[slot] += n;
-        }
+        CNT[slot].fetch_add(n, Relaxed);
     }
-
     pub fn add_total(slot: usize, cycles: u64) {
-        unsafe {
-            let p = arrays();
-            (*p).0[slot] = cycles;
-        }
+        CYC[slot].store(cycles, Relaxed);
     }
-
     pub fn reset() {
-        unsafe {
-            let p = arrays();
-            (*p).0 = [0; SLOTS];
-            (*p).1 = [0; SLOTS];
+        for v in CYC.iter().chain(CNT.iter()) {
+            v.store(0, Relaxed);
         }
     }
-
     pub fn dump(tag: &str) {
-        let (cyc, cnt) = unsafe { *arrays() };
+        let cyc: [u64; SLOTS] = std::array::from_fn(|i| CYC[i].load(Relaxed));
+        let cnt: [u64; SLOTS] = std::array::from_fn(|i| CNT[i].load(Relaxed));
         let total = cyc[super::ITERATE].max(1) as f64;
         eprintln!("==== prof ({tag}) ====");
         for i in 0..SLOTS {
